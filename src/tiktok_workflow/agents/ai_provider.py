@@ -213,7 +213,7 @@ class RuleBasedAIProvider:
 class GeminiVideoAIProvider:
     """Multimodal Gemini video director using lazy-imported google-genai SDK."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when AI_PROVIDER=gemini")
         self.api_key = api_key
@@ -370,7 +370,7 @@ class GeminiVideoAIProvider:
         )
 
 
-def build_ai_provider(provider_name: str, api_key: str = "", model: str = "gemini-2.5-flash") -> AIProvider:
+def build_ai_provider(provider_name: str, api_key: str = "", model: str = "gemini-3.5-flash-lite") -> AIProvider:
     """Instantiate the configured AIProvider backend."""
     normalized = provider_name.strip().lower()
     if normalized == "gemini" and api_key:

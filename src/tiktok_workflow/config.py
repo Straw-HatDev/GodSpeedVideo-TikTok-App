@@ -50,7 +50,7 @@ class AppSettings:
     telegram_api_base_url: str | None = None
     telegram_file_base_url: str | None = None
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     ai_provider: str = "gemini"
     tiktok_client_key: str = ""
     tiktok_client_secret: str = ""
@@ -130,7 +130,7 @@ def load_settings(accounts_path: str | Path | None = None) -> AppSettings:
         telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip() or None,
         telegram_file_base_url=os.getenv("TELEGRAM_FILE_BASE_URL", "").strip() or None,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         ai_provider=os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
         tiktok_client_key=os.getenv("TIKTOK_CLIENT_KEY", "").strip(),
         tiktok_client_secret=os.getenv("TIKTOK_CLIENT_SECRET", "").strip(),

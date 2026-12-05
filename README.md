@@ -60,7 +60,7 @@ Defined in `config/accounts.json`:
 2. Message `@userinfobot` (or similar) to get your numeric Telegram user ID and set `TELEGRAM_ALLOWED_USER_IDS`.
 
 ### 2. Get a Gemini API Key (Full AI Video Editing)
-1. Create an API key in Google AI Studio and set `GEMINI_API_KEY` (default model: `gemini-2.5-flash`).
+1. Create an API key in Google AI Studio and set `GEMINI_API_KEY` (default model: `gemini-3.5-flash-lite`).
 2. `GeminiVideoAIProvider` inspects your raw phone video, trims pauses/stumbles into jump-cuts, adjusts zoom/crop framing, picks a visual theme from that account's pool, writes differentiated captions/hashtags, and generates timed overlays + subtitles for `account_c`.
 
 ### 3. Configure a TikTok Developer App
