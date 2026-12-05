@@ -191,6 +191,45 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         dt_c = datetime.fromisoformat(sched_c)
         self.assertGreaterEqual((dt_c - dt_a).total_seconds(), 3 * 3600)
 
+    async def test_orchestrator_all_three_accounts_staggered_and_differentiated(self) -> None:
+        orchestrator = AgentOrchestrator(
+            accounts_config=self.accounts_cfg,
+            ai_provider=RuleBasedAIProvider(),
+        )
+        base_time = "2026-12-06T12:00:00+00:00"
+        results = await orchestrator.plan_for_selection(
+            target_selection="all_accounts",
+            video_path=Path("talk.mp4"),
+            video_duration_sec=20.0,
+            base_scheduled_at=base_time,
+        )
+        self.assertEqual(len(results), 3)
+        (plan_a, sched_a), (plan_c, sched_c), (plan_b, sched_b) = results
+
+        self.assertEqual(plan_a.account_id, "face_a")
+        self.assertEqual(plan_c.account_id, "account_c")
+        self.assertEqual(plan_b.account_id, "face_b")
+
+        # Paired accounts keep distinct themes, 0% hashtag overlap, and bottom subtitles only
+        self.assertNotEqual(plan_a.theme_id, plan_c.theme_id)
+        self.assertEqual({t.lower() for t in plan_a.hashtags} & {t.lower() for t in plan_c.hashtags}, set())
+        self.assertEqual(plan_a.overlays, [])
+        self.assertGreater(len(plan_a.subtitles), 0)
+        self.assertEqual(plan_c.overlays, [])
+        self.assertGreater(len(plan_c.subtitles), 0)
+
+        # Quantum Carrot (face_b) retains unrestricted creative edits + overlays + subtitles
+        self.assertGreater(len(plan_b.overlays), 0)
+        self.assertGreater(len(plan_b.subtitles), 0)
+        self.assertGreater(plan_b.segments[0].start_sec, plan_b.segments[1].start_sec)
+
+        # 3-way stagger: 0h / +3h / +6h
+        dt_a = datetime.fromisoformat(sched_a)
+        dt_c = datetime.fromisoformat(sched_c)
+        dt_b = datetime.fromisoformat(sched_b)
+        self.assertGreaterEqual((dt_c - dt_a).total_seconds(), 3 * 3600)
+        self.assertGreaterEqual((dt_b - dt_c).total_seconds(), 3 * 3600)
+
     async def test_create_jobs_persists_without_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             storage = WorkflowStorage(Path(tmp) / "workflow.db")

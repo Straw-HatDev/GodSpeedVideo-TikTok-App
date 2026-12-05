@@ -186,6 +186,7 @@ class MenuEngine:
                 "Which TikTok account(s) should edit and schedule this clip?"
             ),
             buttons=[
+                [MenuButton("All 3 Accounts", f"acct:{sid}:all_accounts")],
                 [MenuButton(f"Both ({a_label} & {c_label})", f"acct:{sid}:both_faces")],
                 [
                     MenuButton(a_label, f"acct:{sid}:face_a"),
@@ -226,6 +227,27 @@ class MenuEngine:
                     f"Selected: {profile.display_name}\n"
                     "Pick a visual theme or let the AI agent choose automatically:"
                 )
+        elif len(account_ids) == 3:
+            profile_a = self.accounts_config.get(account_ids[0])
+            profile_c = self.accounts_config.get(account_ids[1])
+            profile_b = self.accounts_config.get(account_ids[2])
+            rows = [
+                [MenuButton("AI Auto-Pick All 3 (Recommended)", f"theme:{sid}:auto")]
+            ]
+            for preset in list_themes_for_account(profile_a):
+                rows.append(
+                    [
+                        MenuButton(
+                            f"{profile_a.short_label}: {preset.name} (others auto)",
+                            f"theme:{sid}:{preset.theme_id}",
+                        )
+                    ]
+                )
+            prompt = (
+                f"Selected: All 3 Accounts ({profile_a.short_label}, {profile_c.short_label} & {profile_b.short_label})\n"
+                f"Pick a theme preference for {profile_a.short_label} or let all 3 agents choose automatically "
+                f"({profile_b.short_label} runs in Unlimited Creative Mode):"
+            )
         else:
             rows = [
                 [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
@@ -249,12 +271,23 @@ class MenuEngine:
 
     def _schedule_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
+        a_label = self.accounts_config.get("face_a").short_label
+        b_label = self.accounts_config.get("face_b").short_label
         c_label = self.accounts_config.get("account_c").short_label
         stagger_hours = self.accounts_config.min_stagger_hours
+        if session.target_selection == "all_accounts":
+            stagger_note = (
+                f"(All 3 accounts stagger +{stagger_hours}h apart: "
+                f"{a_label} → {c_label} → {b_label}.)"
+            )
+        else:
+            stagger_note = (
+                f"(If both accounts are selected, {c_label} automatically staggers +{stagger_hours}h later.)"
+            )
         return MenuResponse(
             text=(
                 "When should this be uploaded to your TikTok Drafts / Inbox?\n"
-                f"(If both accounts are selected, {c_label} automatically staggers +{stagger_hours}h later.)"
+                f"{stagger_note}"
             ),
             buttons=[
                 [MenuButton("Next Recommended Slot (Auto-Staggered)", f"sched:{sid}:auto")],

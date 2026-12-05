@@ -81,6 +81,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(session.state, SessionStep.SELECT_ACCOUNT)
                 menu1_texts = [btn.text for row in menu1.buttons for btn in row]
+                self.assertIn("All 3 Accounts", menu1_texts)
                 self.assertIn("Both (SimulaCode & StrawHat-dev)", menu1_texts)
                 self.assertIn("SimulaCode", menu1_texts)
                 self.assertIn("StrawHat-dev", menu1_texts)
@@ -146,6 +147,50 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     render=False,
                 )
                 self.assertIn("Approved & Scheduled", final_res.text)
+                for j in final_res.jobs:
+                    self.assertEqual(j.status, JobStatus.APPROVED)
+            finally:
+                storage.close()
+
+    async def test_interactive_menu_flow_all_three_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                orchestrator = AgentOrchestrator(
+                    accounts_config=cfg,
+                    ai_provider=RuleBasedAIProvider(),
+                    storage=storage,
+                    rendered_dir=Path(tmp) / "rendered",
+                )
+                engine = MenuEngine(
+                    storage=storage,
+                    accounts_config=cfg,
+                    orchestrator=orchestrator,
+                    timezone_name="UTC",
+                )
+
+                session, _ = engine.start_video_session(
+                    chat_id=99,
+                    user_id=77,
+                    source_video_path=Path(tmp) / "phone.mp4",
+                    video_duration_sec=20.0,
+                )
+                theme_menu = await engine.handle_callback(f"acct:{session.session_id}:all_accounts", render=False)
+                self.assertIn("All 3 Accounts", theme_menu.text)
+
+                sched_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                self.assertIn("All 3 accounts stagger +3h apart", sched_menu.text)
+
+                review = await engine.handle_callback(
+                    f"sched:{session.session_id}:auto",
+                    render=False,
+                    now_utc=datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual([j.account_id for j in review.jobs], ["face_a", "account_c", "face_b"])
+
+                final_res = await engine.handle_callback(f"rev:{session.session_id}:approve", render=False)
+                self.assertEqual(len(final_res.jobs), 3)
                 for j in final_res.jobs:
                     self.assertEqual(j.status, JobStatus.APPROVED)
             finally:

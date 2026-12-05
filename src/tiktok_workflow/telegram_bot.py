@@ -133,6 +133,7 @@ class TelegramWorkflowBot:
         await update.effective_message.reply_text(
             "Send any video from your phone here to start!\n\n"
             "You can route it to:\n"
+            f"• All 3 Accounts ({a_label}, {c_label} & {b_label} — all edited & staggered)\n"
             f"• Both ({a_label} & {c_label} — unique themes, captions, hashtags & bottom subtitles)\n"
             f"• {a_label} (themes, captions, hashtags & bottom subtitles)\n"
             f"• {c_label} (themes, captions, hashtags & bottom subtitles)\n"

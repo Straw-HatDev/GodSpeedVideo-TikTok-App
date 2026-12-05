@@ -31,6 +31,7 @@ def _parse_iso(ts: str) -> datetime:
 def resolve_target_accounts(target_selection: str) -> list[str]:
     """Map Telegram account picker keys to ordered account IDs."""
     mapping = {
+        "all_accounts": ["face_a", "account_c", "face_b"],
         "both_faces": ["face_a", "account_c"],
         "face_a": ["face_a"],
         "account_c": ["account_c"],
@@ -78,27 +79,31 @@ class AgentOrchestrator:
         """Generate differentiated (EditPlan, scheduled_at_iso) pairs for target accounts."""
         account_ids = resolve_target_accounts(target_selection)
         base_dt = _parse_iso(base_scheduled_at) if base_scheduled_at else utc_now() + timedelta(minutes=15)
+        min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
 
         results: list[tuple[EditPlan, str]] = []
         primary_plan: EditPlan | None = None
         primary_schedule_iso: str | None = None
+        prev_schedule_dt: datetime | None = None
 
         for idx, account_id in enumerate(account_ids):
             agent = self.get_agent(account_id)
             constraints: DifferentiationConstraints | None = None
             apply_override = theme_override
 
-            if idx > 0 and primary_plan is not None:
-                constraints = DifferentiationConstraints(
-                    avoid_theme_id=primary_plan.theme_id,
-                    avoid_hashtags=list(primary_plan.hashtags),
-                    avoid_caption=primary_plan.caption,
-                    avoid_scheduled_at=primary_schedule_iso,
-                )
-                # When routing to both face accounts with a single theme override,
-                # keep Face B on a distinct theme from its own pool.
-                if apply_override == primary_plan.theme_id:
+            if idx > 0:
+                if agent.profile.creative_mode:
+                    # Keep creative_mode accounts unrestricted and free from theme override collisions.
                     apply_override = None
+                elif primary_plan is not None:
+                    constraints = DifferentiationConstraints(
+                        avoid_theme_id=primary_plan.theme_id,
+                        avoid_hashtags=list(primary_plan.hashtags),
+                        avoid_caption=primary_plan.caption,
+                        avoid_scheduled_at=primary_schedule_iso,
+                    )
+                    if apply_override == primary_plan.theme_id:
+                        apply_override = None
 
             plan = await agent.generate_plan(
                 video_path=video_path,
@@ -108,21 +113,26 @@ class AgentOrchestrator:
             )
 
             sched_dt = base_dt
-            if idx > 0 and primary_schedule_iso is not None:
-                min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
-                primary_dt = _parse_iso(primary_schedule_iso)
-                if abs(sched_dt - primary_dt) < min_gap:
-                    sched_dt = primary_dt + min_gap
+            if prev_schedule_dt is not None and (sched_dt - prev_schedule_dt) < min_gap:
+                sched_dt = prev_schedule_dt + min_gap
 
             sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
+            prev_schedule_dt = sched_dt
             if idx == 0:
                 primary_plan = plan
                 primary_schedule_iso = sched_iso
 
             results.append((plan, sched_iso))
 
-        if len(results) == 2:
-            results = self.ensure_differentiated_pair(results[0], results[1])
+        if len(results) >= 2 and not self.accounts_config.get(results[1][0].account_id).creative_mode:
+            pair = self.ensure_differentiated_pair(results[0], results[1])
+            results[0], results[1] = pair[0], pair[1]
+            if len(results) >= 3:
+                dt_second = _parse_iso(results[1][1])
+                dt_third = _parse_iso(results[2][1])
+                if (dt_third - dt_second) < min_gap:
+                    dt_third = dt_second + min_gap
+                results[2] = (results[2][0], dt_third.astimezone(timezone.utc).isoformat())
         return results
 
     def ensure_differentiated_pair(
