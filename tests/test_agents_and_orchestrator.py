@@ -18,6 +18,7 @@ from tiktok_workflow.models import (
     AccountProfile,
     EditPlan,
     SubtitleCue,
+    TextMode,
     TextOverlayCue,
     VideoSegment,
 )
@@ -55,8 +56,20 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.accounts_cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
 
     async def test_caption_only_agent_strips_overlays_and_subtitles(self) -> None:
+        caption_only_profile = AccountProfile(
+            account_id="custom_cap",
+            display_name="Caption Only Test",
+            short_label="CapOnly",
+            content_type="face_talking",
+            text_mode=TextMode.CAPTION_ONLY,
+            persona="Direct",
+            tone="warm",
+            visual_theme_pool=["warm_cinematic"],
+            default_theme_id="warm_cinematic",
+            hashtag_pool=["#storytime"],
+        )
         agent = AccountAgent(
-            profile=self.accounts_cfg.get("face_a"),
+            profile=caption_only_profile,
             ai_provider=CollidingMockAIProvider(),
         )
         plan = await agent.generate_plan(
@@ -66,20 +79,77 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.overlays, [])
         self.assertEqual(plan.subtitles, [])
 
-    async def test_account_c_keeps_overlays_and_subtitles(self) -> None:
-        agent = AccountAgent(
-            profile=self.accounts_cfg.get("account_c"),
-            ai_provider=RuleBasedAIProvider(),
-        )
-        plan = await agent.generate_plan(
-            video_path=Path("clip.mp4"),
-            video_duration_sec=18.0,
-        )
-        self.assertGreater(len(plan.overlays), 0)
-        self.assertGreater(len(plan.subtitles), 0)
-        self.assertIn(plan.theme_id, self.accounts_cfg.get("account_c").visual_theme_pool)
+    async def test_subtitles_only_agents_keep_bottom_subtitles_and_strip_overlays(self) -> None:
+        for acc_id in ("face_a", "account_c"):
+            agent = AccountAgent(
+                profile=self.accounts_cfg.get(acc_id),
+                ai_provider=CollidingMockAIProvider(),
+            )
+            plan = await agent.generate_plan(
+                video_path=Path("clip.mp4"),
+                video_duration_sec=18.0,
+            )
+            self.assertEqual(plan.overlays, [])
+            self.assertGreater(len(plan.subtitles), 0)
 
-    async def test_orchestrator_enforces_full_differentiation_on_both_faces(self) -> None:
+    async def test_quantum_carrot_creative_mode_unrestricted(self) -> None:
+        class CreativeColdOpenProvider:
+            async def plan_edit(self, **kwargs):
+                return EditPlan(
+                    account_id="face_b",
+                    theme_id="neon_highlight",
+                    segments=[
+                        VideoSegment(
+                            start_sec=11.0,
+                            end_sec=13.5,
+                            zoom_factor=1.45,
+                            crop_x_offset=0.1,
+                            crop_y_offset=-0.1,
+                            speed=1.2,
+                            effect="vibrant_pop",
+                            reason="Cold open hook",
+                        ),
+                        VideoSegment(
+                            start_sec=0.0,
+                            end_sec=6.0,
+                            zoom_factor=1.05,
+                            speed=1.0,
+                            effect="none",
+                            reason="Setup",
+                        ),
+                        VideoSegment(
+                            start_sec=6.0,
+                            end_sec=11.0,
+                            zoom_factor=1.35,
+                            speed=0.85,
+                            effect="bw_noir",
+                            reason="Pattern interrupt",
+                        ),
+                    ],
+                    overlays=[
+                        TextOverlayCue(start_sec=11.0, end_sec=13.0, text="HOOK", position="top_hook"),
+                        TextOverlayCue(start_sec=6.5, end_sec=9.0, text="TWIST", position="center_impact"),
+                    ],
+                    subtitles=[SubtitleCue(start_sec=0.5, end_sec=3.0, text="Watch what happens next.")],
+                    caption="Unrestricted creative edit",
+                    hashtags=["#one", "#two", "#three", "#four", "#five", "#six", "#seven"],
+                )
+
+        agent = AccountAgent(
+            profile=self.accounts_cfg.get("face_b"),
+            ai_provider=CreativeColdOpenProvider(),
+        )
+        plan = await agent.generate_plan(video_path=Path("clip.mp4"), video_duration_sec=15.0)
+        self.assertEqual(plan.theme_id, "neon_highlight")
+        # Nonlinear cold-open segment order preserved (11.0 before 0.0)
+        self.assertEqual(plan.segments[0].start_sec, 11.0)
+        self.assertEqual(plan.segments[1].start_sec, 0.0)
+        self.assertAlmostEqual(plan.segments[0].speed, 1.2)
+        self.assertEqual(plan.segments[2].effect, "bw_noir")
+        self.assertEqual(plan.overlays[1].position, "center_impact")
+        self.assertEqual(len(plan.hashtags), 7)
+
+    async def test_orchestrator_enforces_full_differentiation_on_paired_accounts(self) -> None:
         orchestrator = AgentOrchestrator(
             accounts_config=self.accounts_cfg,
             ai_provider=CollidingMockAIProvider(),
@@ -92,34 +162,34 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
             base_scheduled_at=base_time,
         )
         self.assertEqual(len(results), 2)
-        (plan_a, sched_a), (plan_b, sched_b) = results
+        (plan_a, sched_a), (plan_c, sched_c) = results
 
-        # Distinct accounts and themes
+        # Distinct accounts (SimulaCode + StrawHat-dev) and distinct themes
         self.assertEqual(plan_a.account_id, "face_a")
-        self.assertEqual(plan_b.account_id, "face_b")
-        self.assertNotEqual(plan_a.theme_id, plan_b.theme_id)
-        self.assertIn(plan_b.theme_id, self.accounts_cfg.get("face_b").visual_theme_pool)
+        self.assertEqual(plan_c.account_id, "account_c")
+        self.assertNotEqual(plan_a.theme_id, plan_c.theme_id)
+        self.assertIn(plan_c.theme_id, self.accounts_cfg.get("account_c").visual_theme_pool)
 
         # Zero hashtag overlap
         tags_a = {t.lower() for t in plan_a.hashtags}
-        tags_b = {t.lower() for t in plan_b.hashtags}
-        self.assertEqual(tags_a & tags_b, set())
-        self.assertGreater(len(tags_b), 0)
+        tags_c = {t.lower() for t in plan_c.hashtags}
+        self.assertEqual(tags_a & tags_c, set())
+        self.assertGreater(len(tags_c), 0)
 
         # Distinct captions and distinct zoom
-        self.assertNotEqual(plan_a.caption.strip().lower(), plan_b.caption.strip().lower())
-        self.assertNotEqual(plan_a.segments[0].zoom_factor, plan_b.segments[0].zoom_factor)
+        self.assertNotEqual(plan_a.caption.strip().lower(), plan_c.caption.strip().lower())
+        self.assertNotEqual(plan_a.segments[0].zoom_factor, plan_c.segments[0].zoom_factor)
 
-        # Both face accounts strictly caption_only
+        # Both paired accounts allow bottom subtitles and strip overlays
         self.assertEqual(plan_a.overlays, [])
-        self.assertEqual(plan_a.subtitles, [])
-        self.assertEqual(plan_b.overlays, [])
-        self.assertEqual(plan_b.subtitles, [])
+        self.assertGreater(len(plan_a.subtitles), 0)
+        self.assertEqual(plan_c.overlays, [])
+        self.assertGreater(len(plan_c.subtitles), 0)
 
         # Staggered schedule >= 3 hours apart
         dt_a = datetime.fromisoformat(sched_a)
-        dt_b = datetime.fromisoformat(sched_b)
-        self.assertGreaterEqual((dt_b - dt_a).total_seconds(), 3 * 3600)
+        dt_c = datetime.fromisoformat(sched_c)
+        self.assertGreaterEqual((dt_c - dt_a).total_seconds(), 3 * 3600)
 
     async def test_create_jobs_persists_without_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

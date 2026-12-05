@@ -29,14 +29,24 @@ class ConfigAndStorageTests(unittest.TestCase):
         cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
         self.assertEqual(cfg.min_stagger_hours, 3)
         self.assertEqual(set(cfg.accounts.keys()), {"face_a", "face_b", "account_c"})
-        self.assertEqual(cfg.get("face_a").text_mode, TextMode.CAPTION_ONLY)
-        self.assertEqual(cfg.get("face_b").text_mode, TextMode.CAPTION_ONLY)
-        self.assertEqual(cfg.get("account_c").text_mode, TextMode.OVERLAYS_AND_SUBTITLES)
 
-        # Ensure Face A and Face B visual theme pools do not overlap
+        self.assertEqual(cfg.get("face_a").short_label, "SimulaCode")
+        self.assertEqual(cfg.get("face_a").text_mode, TextMode.SUBTITLES_ONLY)
+        self.assertFalse(cfg.get("face_a").creative_mode)
+
+        self.assertEqual(cfg.get("account_c").short_label, "StrawHat-dev")
+        self.assertEqual(cfg.get("account_c").text_mode, TextMode.SUBTITLES_ONLY)
+        self.assertFalse(cfg.get("account_c").creative_mode)
+
+        self.assertEqual(cfg.get("face_b").short_label, "Quantum Carrot")
+        self.assertEqual(cfg.get("face_b").text_mode, TextMode.OVERLAYS_AND_SUBTITLES)
+        self.assertTrue(cfg.get("face_b").creative_mode)
+        self.assertEqual(len(cfg.get("face_b").visual_theme_pool), 9)
+
+        # Ensure SimulaCode (face_a) and StrawHat-dev (account_c) visual theme pools do not overlap
         pool_a = set(cfg.get("face_a").visual_theme_pool)
-        pool_b = set(cfg.get("face_b").visual_theme_pool)
-        self.assertEqual(pool_a & pool_b, set())
+        pool_c = set(cfg.get("account_c").visual_theme_pool)
+        self.assertEqual(pool_a & pool_c, set())
 
     def test_invalid_default_theme_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

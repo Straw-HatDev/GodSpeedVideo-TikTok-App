@@ -81,10 +81,10 @@ class RuleBasedAIProvider:
         topic = stem_hint if stem_hint and not stem_hint.isdigit() else "this takeaway"
         if account.account_id == "face_a":
             caption = f"Real talk on {topic} — here is what actually changed things for me."
-        elif account.account_id == "face_b":
+        elif account.account_id == "account_c":
             caption = f"Hot take: stop overcomplicating {topic}. Use this 3-step breakdown instead."
         else:
-            caption = f"Watch until the end for the {topic} breakdown."
+            caption = f"Wait until the transition on {topic} — built from scratch."
 
         if caption.strip().lower() == avoid_caption:
             caption = f"[{account.short_label}] {caption}"
@@ -92,7 +92,9 @@ class RuleBasedAIProvider:
         overlays: list[TextOverlayCue] = []
         subtitles: list[SubtitleCue] = []
         if account.text_mode == TextMode.OVERLAYS_AND_SUBTITLES:
-            overlays = self._build_overlays(segments)
+            overlays = self._build_overlays(segments, creative=account.creative_mode)
+            subtitles = self._build_subtitles(segments)
+        elif account.text_mode == TextMode.SUBTITLES_ONLY:
             subtitles = self._build_subtitles(segments)
 
         return EditPlan(
@@ -111,6 +113,50 @@ class RuleBasedAIProvider:
 
     @staticmethod
     def _build_segments(duration: float, account: AccountProfile) -> list[VideoSegment]:
+        if account.creative_mode and duration >= 6.0:
+            climax_start = round(duration * 0.72, 3)
+            climax_end = round(min(duration, climax_start + 2.2), 3)
+            setup_end = round(duration * 0.45, 3)
+            return [
+                VideoSegment(
+                    start_sec=climax_start,
+                    end_sec=climax_end,
+                    zoom_factor=1.28,
+                    crop_x_offset=0.04,
+                    reason="Cold-open climax hook",
+                    speed=1.15,
+                    crop_y_offset=-0.04,
+                    effect="vibrant_pop",
+                ),
+                VideoSegment(
+                    start_sec=0.0,
+                    end_sec=setup_end,
+                    zoom_factor=1.06,
+                    crop_x_offset=-0.03,
+                    reason="Fast setup",
+                    speed=1.0,
+                    effect="none",
+                ),
+                VideoSegment(
+                    start_sec=setup_end,
+                    end_sec=climax_start,
+                    zoom_factor=1.35,
+                    crop_x_offset=0.06,
+                    reason="Dramatic pattern interrupt",
+                    speed=0.92,
+                    effect="bw_noir",
+                ),
+                VideoSegment(
+                    start_sec=climax_start,
+                    end_sec=round(duration, 3),
+                    zoom_factor=1.18,
+                    crop_x_offset=0.0,
+                    reason="Cinematic payoff",
+                    speed=1.05,
+                    effect="dreamy_glow",
+                ),
+            ]
+
         if account.cutting_style == "rapid_jumpcut" and duration >= 8.0:
             # Remove small simulated breathing gaps and apply punch-in zoom alternating.
             cut_points = [
@@ -162,18 +208,28 @@ class RuleBasedAIProvider:
         ]
 
     @staticmethod
-    def _build_overlays(segments: list[VideoSegment]) -> list[TextOverlayCue]:
+    def _build_overlays(segments: list[VideoSegment], *, creative: bool = False) -> list[TextOverlayCue]:
         first = segments[0]
         hook_end = min(first.end_sec, first.start_sec + 4.0)
         cues = [
             TextOverlayCue(
                 start_sec=first.start_sec,
                 end_sec=round(hook_end, 3),
-                text="WAIT FOR THIS PART",
+                text="WAIT FOR THE TWIST" if creative else "WAIT FOR THIS PART",
                 position="top_hook",
             )
         ]
-        if len(segments) > 1:
+        if creative and len(segments) > 2:
+            third = segments[2]
+            cues.append(
+                TextOverlayCue(
+                    start_sec=third.start_sec,
+                    end_sec=round(min(third.end_sec, third.start_sec + 2.5), 3),
+                    text="WATCH THIS SHIFT",
+                    position="center_impact",
+                )
+            )
+        elif len(segments) > 1:
             second = segments[1]
             cues.append(
                 TextOverlayCue(
@@ -253,15 +309,24 @@ class GeminiVideoAIProvider:
         class _SegmentSchema(BaseModel):
             start_sec: float = Field(description="Start timestamp in seconds of source video.")
             end_sec: float = Field(description="End timestamp in seconds of source video.")
-            zoom_factor: float = Field(description="Zoom multiplier between 1.0 and 1.35.")
+            zoom_factor: float = Field(description="Zoom multiplier between 1.0 and 1.65.")
             crop_x_offset: float = Field(description="Horizontal framing offset -0.25 to 0.25.")
+            crop_y_offset: float = Field(default=0.0, description="Vertical framing offset -0.25 to 0.25.")
+            speed: float = Field(default=1.0, description="Playback speed 0.75-1.5; 1.0 for normal.")
+            effect: str = Field(
+                default="none",
+                description="Visual FX: none, bw_noir, dreamy_glow, mirror, vibrant_pop, or vintage_film.",
+            )
             reason: str = Field(description="Why this segment is kept.")
 
         class _OverlaySchema(BaseModel):
             start_sec: float
             end_sec: float
             text: str
-            position: str = "top_hook"
+            position: str = Field(
+                default="top_hook",
+                description="top_hook, center_impact, or lower_callout",
+            )
 
         class _SubtitleSchema(BaseModel):
             start_sec: float
@@ -298,8 +363,9 @@ class GeminiVideoAIProvider:
                 constraints=constraints,
             )
 
+            model_name = account.ai_model or self.model
             response = client.models.generate_content(
-                model=self.model,
+                model=model_name,
                 contents=[prompt, uploaded],
                 config={
                     "response_mime_type": "application/json",
@@ -327,15 +393,6 @@ class GeminiVideoAIProvider:
         theme_override: str | None,
         constraints: DifferentiationConstraints | None,
     ) -> str:
-        text_rule = (
-            "CRITICAL: text_mode is 'caption_only'. Return EMPTY lists for overlays ([]) and subtitles ([]). "
-            "Do NOT generate any on-screen text or subtitles."
-            if account.text_mode == TextMode.CAPTION_ONLY
-            else (
-                "text_mode is 'overlays_and_subtitles'. Generate punchy top-screen hook overlays "
-                "AND accurate word-grouped subtitles for spoken dialogue using source-video timestamps."
-            )
-        )
         theme_rule = (
             f"Use exact theme_id '{theme_override}'."
             if theme_override
@@ -354,6 +411,47 @@ class GeminiVideoAIProvider:
 
         diff_block = "\n".join(diff_lines) if diff_lines else "- No external negative constraints."
 
+        if account.creative_mode:
+            return (
+                f"You are the UNRESTRICTED Creative Director for '{account.display_name}'.\n"
+                f"Persona: {account.persona}\n"
+                f"Tone: {account.tone}\n"
+                f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
+                "You have COMPLETE, UNLIMITED CREATIVE FREEDOM to transform this raw clip into a scroll-stopping, "
+                "high-retention TikTok edit that feels crafted by a top-1% human video editor.\n\n"
+                "Creative Toolkit & Rules:\n"
+                f"- {theme_rule}\n"
+                f"- Nonlinear Storytelling: You are encouraged to re-order segments within [0, {video_duration_sec:.2f}]! "
+                "Start with a 1.5–3s cold-open climax/reaction hook from later in the clip if stronger, use rapid rhythm cuts, "
+                "pattern interrupts, or dramatic punchline replays (keep total segments <= 10).\n"
+                "- Dynamic Framing & Camera Motion: Vary zoom_factor (1.0–1.65) and crop_x_offset / crop_y_offset (-0.25 to 0.25) "
+                "between cuts for energy and visual rhythm.\n"
+                "- Speed Ramps & Visual FX: Use speed (0.75 slow-mo emphasis up to 1.5 fast-forward montage, 1.0 normal) and "
+                "per-segment effect ('none', 'bw_noir', 'dreamy_glow', 'mirror', 'vibrant_pop', 'vintage_film') tastefully "
+                "on punchlines, transitions, or flashbacks to maximize retention without feeling random.\n"
+                "- Kinetic Overlays & Subtitles: Craft bold, punchy overlays using 'top_hook', 'center_impact', or 'lower_callout' "
+                "with source-video timestamps AND crisp, accurate bottom-screen spoken subtitles (3–6 words per cue).\n"
+                "- Write an unforgettable, native TikTok caption and any relevant hashtags (no restrictions).\n"
+                "- Preserve original voice audio (do NOT add music; user picks trending sound in TikTok Drafts).\n"
+                f"Differentiation constraints:\n{diff_block}\n"
+            )
+
+        if account.text_mode == TextMode.CAPTION_ONLY:
+            text_rule = (
+                "CRITICAL: text_mode is 'caption_only'. Return EMPTY lists for overlays ([]) and subtitles ([]). "
+                "Do NOT generate any on-screen text or subtitles."
+            )
+        elif account.text_mode == TextMode.SUBTITLES_ONLY:
+            text_rule = (
+                "CRITICAL: text_mode is 'subtitles_only'. Return an EMPTY list for overlays ([]). "
+                "Generate accurate bottom-of-video spoken subtitles in short 3-6 word chunks using source-video timestamps."
+            )
+        else:
+            text_rule = (
+                "text_mode is 'overlays_and_subtitles'. Generate punchy top-screen hook overlays "
+                "AND accurate word-grouped subtitles for spoken dialogue using source-video timestamps."
+            )
+
         return (
             f"You are the dedicated TikTok video editing director for '{account.display_name}'.\n"
             f"Persona: {account.persona}\n"
@@ -362,7 +460,8 @@ class GeminiVideoAIProvider:
             f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
             f"Keep original voice audio intact (do NOT suggest adding background music; user picks trending sounds in TikTok Drafts).\n\n"
             f"Rules:\n"
-            f"- Trim dead air, stumbles, awkward pauses, and bad takes into clean jump-cut segments within [0, {video_duration_sec:.2f}].\n"
+            f"- Trim dead air, stumbles, awkward pauses, and bad takes into clean ascending jump-cut segments within [0, {video_duration_sec:.2f}].\n"
+            f"- Keep speed=1.0, crop_y_offset=0.0, and effect='none' on every segment.\n"
             f"- {theme_rule}\n"
             f"- {text_rule}\n"
             f"- Write a compelling TikTok post caption tailored to this account's persona and include 4-6 relevant hashtags inspired by {account.hashtag_pool}.\n"

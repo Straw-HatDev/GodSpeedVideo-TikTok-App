@@ -31,36 +31,73 @@ def escape_ffmpeg_filter_path(path: str | Path) -> str:
     return posix.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
-def _segment_video_filter(seg: VideoSegment, index: int) -> str:
-    """Trim, apply dynamic crop/zoom, normalize to 1080x1920 30fps, and reset PTS."""
-    zoom = max(1.0, min(1.5, float(seg.zoom_factor)))
-    crop_offset = max(-0.25, min(0.25, float(seg.crop_x_offset)))
+EFFECT_FILTERS: dict[str, str] = {
+    "bw_noir": "hue=s=0,eq=contrast=1.28:brightness=-0.02",
+    "dreamy_glow": "eq=brightness=0.04:saturation=1.22:gamma=1.08",
+    "mirror": "hflip",
+    "vibrant_pop": "eq=contrast=1.20:saturation=1.42",
+    "vintage_film": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+}
+
+
+def _segment_video_filter(
+    seg: VideoSegment,
+    index: int,
+    *,
+    input_idx: int = 0,
+    use_trim: bool = True,
+) -> str:
+    """Trim, apply dynamic crop/zoom, speed, creative FX, normalize to 1080x1920 30fps, and reset PTS."""
+    zoom = max(1.0, min(1.65, float(seg.zoom_factor)))
+    crop_x_offset = max(-0.25, min(0.25, float(seg.crop_x_offset)))
+    crop_y_offset = max(-0.25, min(0.25, float(seg.crop_y_offset)))
+    speed = max(0.75, min(1.5, float(seg.speed)))
+
     zoom_w = int(round(1080 * zoom))
     zoom_h = int(round(1920 * zoom))
-    # Horizontal offset shifts the crop window inside the zoomed frame.
     max_shift_x = max(0, (zoom_w - 1080) // 2)
-    crop_x = int(round((zoom_w - 1080) / 2 + crop_offset * max_shift_x))
+    max_shift_y = max(0, (zoom_h - 1920) // 2)
+    crop_x = int(round((zoom_w - 1080) / 2 + crop_x_offset * max_shift_x))
     crop_x = max(0, min(zoom_w - 1080, crop_x))
-    crop_y = max(0, (zoom_h - 1920) // 2)
+    crop_y = int(round((zoom_h - 1920) / 2 + crop_y_offset * max_shift_y))
+    crop_y = max(0, min(zoom_h - 1920, crop_y))
 
-    stages = [
-        f"trim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}",
-        "setpts=PTS-STARTPTS",
-        "fps=30",
-        f"scale={zoom_w}:{zoom_h}:force_original_aspect_ratio=increase",
-        f"crop=1080:1920:{crop_x}:{crop_y}",
-        "setsar=1",
-    ]
-    return f"[0:v]{','.join(stages)}[v{index}]"
+    stages: list[str] = []
+    if use_trim:
+        stages.append(f"trim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}")
+    if abs(speed - 1.0) > 0.01:
+        stages.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")
+    else:
+        stages.append("setpts=PTS-STARTPTS")
+    stages.extend(
+        [
+            "fps=30",
+            f"scale={zoom_w}:{zoom_h}:force_original_aspect_ratio=increase",
+            f"crop=1080:1920:{crop_x}:{crop_y}",
+            "setsar=1",
+        ]
+    )
+    if seg.effect in EFFECT_FILTERS:
+        stages.append(EFFECT_FILTERS[seg.effect])
+    return f"[{input_idx}:v]{','.join(stages)}[v{index}]"
 
 
-def _segment_audio_filter(seg: VideoSegment, index: int) -> str:
-    stages = [
-        f"atrim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}",
-        "asetpts=PTS-STARTPTS",
-        "aformat=sample_rates=44100:channel_layouts=stereo",
-    ]
-    return f"[0:a]{','.join(stages)}[a{index}]"
+def _segment_audio_filter(
+    seg: VideoSegment,
+    index: int,
+    *,
+    input_idx: int = 0,
+    use_trim: bool = True,
+) -> str:
+    speed = max(0.75, min(1.5, float(seg.speed)))
+    stages: list[str] = []
+    if use_trim:
+        stages.append(f"atrim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}")
+    stages.append("asetpts=PTS-STARTPTS")
+    if abs(speed - 1.0) > 0.01:
+        stages.append(f"atempo={speed:.4f}")
+    stages.append("aformat=sample_rates=44100:channel_layouts=stereo")
+    return f"[{input_idx}:a]{','.join(stages)}[a{index}]"
 
 
 def build_ffmpeg_command(
@@ -76,14 +113,21 @@ def build_ffmpeg_command(
     """Compile an EditPlan + ThemePreset into a deterministic FFmpeg render command."""
     preset = theme or get_theme(edit_plan.theme_id)
     segments = edit_plan.segments or [VideoSegment(start_sec=0.0, end_sec=30.0)]
+    is_monotonic = all(
+        segments[i].start_sec >= segments[i - 1].end_sec for i in range(1, len(segments))
+    )
+    use_trim = is_monotonic
 
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
 
     for idx, seg in enumerate(segments):
-        filter_parts.append(_segment_video_filter(seg, idx))
+        in_idx = 0 if use_trim else idx
+        filter_parts.append(_segment_video_filter(seg, idx, input_idx=in_idx, use_trim=use_trim))
         if has_audio:
-            filter_parts.append(_segment_audio_filter(seg, idx))
+            filter_parts.append(
+                _segment_audio_filter(seg, idx, input_idx=in_idx, use_trim=use_trim)
+            )
             concat_inputs.append(f"[v{idx}][a{idx}]")
         else:
             concat_inputs.append(f"[v{idx}]")
@@ -98,7 +142,8 @@ def build_ffmpeg_command(
     video_post = list(preset.to_ffmpeg_filters())
     allow_burned_text = (
         account_profile is None
-        or account_profile.text_mode == TextMode.OVERLAYS_AND_SUBTITLES
+        or account_profile.text_mode
+        in (TextMode.SUBTITLES_ONLY, TextMode.OVERLAYS_AND_SUBTITLES)
     )
     if allow_burned_text and ass_path is not None:
         escaped_ass = escape_ffmpeg_filter_path(ass_path)
@@ -123,9 +168,25 @@ def build_ffmpeg_command(
         "2",
         "-filter_complex_threads",
         "2",
-        "-i",
-        str(source_path),
     ]
+    if use_trim:
+        cmd.extend(["-i", str(source_path)])
+        null_audio_input_idx = 1
+    else:
+        # Per-segment fast seek keeps RAM flat for nonlinear cold-open or replay cuts.
+        for seg in segments:
+            cmd.extend(
+                [
+                    "-ss",
+                    f"{seg.start_sec:.3f}",
+                    "-t",
+                    f"{max(0.2, seg.duration()):.3f}",
+                    "-i",
+                    str(source_path),
+                ]
+            )
+        null_audio_input_idx = len(segments)
+
     if not has_audio:
         cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
 
@@ -136,7 +197,7 @@ def build_ffmpeg_command(
             "-map",
             "[vout]",
             "-map",
-            "[aout]" if has_audio else "1:a",
+            "[aout]" if has_audio else f"{null_audio_input_idx}:a",
             "-c:v",
             "libx264",
             "-threads",
@@ -206,15 +267,21 @@ def prepare_ass_file(
     ass_path: str | Path,
     account_profile: AccountProfile,
 ) -> Path | None:
-    """Write .ass overlays/subtitles only for accounts with text_mode=overlays_and_subtitles."""
-    if account_profile.text_mode != TextMode.OVERLAYS_AND_SUBTITLES:
+    """Write .ass overlays/subtitles respecting account text_mode."""
+    if account_profile.text_mode == TextMode.CAPTION_ONLY:
         return None
-    if not edit_plan.overlays and not edit_plan.subtitles:
+    overlays = (
+        edit_plan.overlays
+        if account_profile.text_mode == TextMode.OVERLAYS_AND_SUBTITLES
+        else []
+    )
+    subtitles = edit_plan.subtitles
+    if not overlays and not subtitles:
         return None
 
     mapped_overlays, mapped_subtitles = remap_cues_to_segments(
-        edit_plan.overlays,
-        edit_plan.subtitles,
+        overlays,
+        subtitles,
         edit_plan.segments,
     )
     ass_text = generate_ass_subtitles(mapped_overlays, mapped_subtitles, theme=theme)

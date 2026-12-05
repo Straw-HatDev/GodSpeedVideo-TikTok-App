@@ -52,16 +52,17 @@ def remap_cues_to_segments(
         spans: list[tuple[float, float]] = []
         offset = 0.0
         for seg in segments:
+            speed = max(0.5, min(2.0, float(seg.speed)))
             overlap_start = max(start_sec, seg.start_sec)
             overlap_end = min(end_sec, seg.end_sec)
             if overlap_end > overlap_start + 0.05:
                 spans.append(
                     (
-                        offset + (overlap_start - seg.start_sec),
-                        offset + (overlap_end - seg.start_sec),
+                        offset + (overlap_start - seg.start_sec) / speed,
+                        offset + (overlap_end - seg.start_sec) / speed,
                     )
                 )
-            offset += seg.duration()
+            offset += seg.duration() / speed
         return spans
 
     for ov in overlays:
@@ -120,6 +121,16 @@ def generate_ass_subtitles(
                 "100,100,0,0,3,14,0,8,90,160,240,1"
             ),
             (
+                f"Style: CenterImpact,{preset.font_name},74,{preset.overlay_primary_ass},"
+                f"&H000000FF,&H00000000,&HB0000000,-1,0,0,0,"
+                "100,100,1,0,1,6,3,5,90,160,0,1"
+            ),
+            (
+                f"Style: LowerCallout,{preset.font_name},58,{preset.overlay_primary_ass},"
+                f"&H000000FF,&H00000000,{preset.overlay_back_ass},-1,0,0,0,"
+                "100,100,0,0,3,12,0,2,90,160,560,1"
+            ),
+            (
                 f"Style: BottomSubtitle,{preset.font_name},56,{preset.subtitle_primary_ass},"
                 f"&H000000FF,{preset.subtitle_outline_ass},&H80000000,-1,0,0,0,"
                 "100,100,0,0,1,4,2,2,90,160,420,1"
@@ -136,8 +147,18 @@ def generate_ass_subtitles(
             continue
         start = format_ass_timestamp(ov.start_sec)
         end = format_ass_timestamp(ov.end_sec)
+        escaped = escape_ass_text(ov.text)
+        if ov.position == "center_impact":
+            style = "CenterImpact"
+            text_payload = r"{\fad(120,120)}" + escaped
+        elif ov.position == "lower_callout":
+            style = "LowerCallout"
+            text_payload = r"{\fad(120,120)}" + escaped
+        else:
+            style = "HookOverlay"
+            text_payload = escaped
         events.append(
-            f"Dialogue: 1,{start},{end},HookOverlay,,0,0,0,,{escape_ass_text(ov.text)}"
+            f"Dialogue: 1,{start},{end},{style},,0,0,0,,{text_payload}"
         )
 
     for sub in subtitles:

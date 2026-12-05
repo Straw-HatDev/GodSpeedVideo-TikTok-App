@@ -186,30 +186,50 @@ class MenuEngine:
                 "Which TikTok account(s) should edit and schedule this clip?"
             ),
             buttons=[
-                [MenuButton(f"Both ({a_label} & {b_label})", f"acct:{sid}:both_faces")],
+                [MenuButton(f"Both ({a_label} & {c_label})", f"acct:{sid}:both_faces")],
                 [
                     MenuButton(a_label, f"acct:{sid}:face_a"),
-                    MenuButton(b_label, f"acct:{sid}:face_b"),
+                    MenuButton(c_label, f"acct:{sid}:account_c"),
                 ],
-                [MenuButton(f"{c_label} (Overlays + Subtitles)", f"acct:{sid}:account_c")],
+                [MenuButton(f"{b_label} (Unlimited Creative)", f"acct:{sid}:face_b")],
             ],
         )
 
     def _theme_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
         account_ids = resolve_target_accounts(session.target_selection)
-        rows: list[list[MenuButton]] = [
-            [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
-        ]
         if len(account_ids) == 1:
             profile = self.accounts_config.get(account_ids[0])
-            for preset in list_themes_for_account(profile):
-                rows.append([MenuButton(f"{preset.name} — {preset.description[:32]}", f"theme:{sid}:{preset.theme_id}")])
-            prompt = (
-                f"Selected: {profile.display_name}\n"
-                "Pick a visual theme or let the AI agent choose automatically:"
-            )
+            themes = list_themes_for_account(profile)
+            if profile.creative_mode:
+                rows: list[list[MenuButton]] = [
+                    [MenuButton("AI Unlimited Creative Director (Recommended)", f"theme:{sid}:auto")]
+                ]
+                for idx in range(0, len(themes), 2):
+                    rows.append(
+                        [
+                            MenuButton(p.name, f"theme:{sid}:{p.theme_id}")
+                            for p in themes[idx : idx + 2]
+                        ]
+                    )
+                prompt = (
+                    f"Selected: {profile.display_name} (Unrestricted Creative Mode)\n"
+                    "Let the AI creative director choose the best look & FX automatically, or pick a theme:"
+                )
+            else:
+                rows = [
+                    [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
+                ]
+                for preset in themes:
+                    rows.append([MenuButton(f"{preset.name} — {preset.description[:32]}", f"theme:{sid}:{preset.theme_id}")])
+                prompt = (
+                    f"Selected: {profile.display_name}\n"
+                    "Pick a visual theme or let the AI agent choose automatically:"
+                )
         else:
+            rows = [
+                [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
+            ]
             profile_a = self.accounts_config.get(account_ids[0])
             profile_b = self.accounts_config.get(account_ids[1])
             for preset in list_themes_for_account(profile_a):
@@ -229,12 +249,12 @@ class MenuEngine:
 
     def _schedule_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
-        b_label = self.accounts_config.get("face_b").short_label
+        c_label = self.accounts_config.get("account_c").short_label
         stagger_hours = self.accounts_config.min_stagger_hours
         return MenuResponse(
             text=(
                 "When should this be uploaded to your TikTok Drafts / Inbox?\n"
-                f"(If both accounts are selected, {b_label} automatically staggers +{stagger_hours}h later.)"
+                f"(If both accounts are selected, {c_label} automatically staggers +{stagger_hours}h later.)"
             ),
             buttons=[
                 [MenuButton("Next Recommended Slot (Auto-Staggered)", f"sched:{sid}:auto")],

@@ -15,6 +15,9 @@ from tiktok_workflow.models import (
 )
 from tiktok_workflow.themes import THEMES
 
+VALID_EFFECTS = {"none", "bw_noir", "dreamy_glow", "mirror", "vibrant_pop", "vintage_film"}
+VALID_OVERLAY_POSITIONS = {"top_hook", "center_impact", "lower_callout"}
+
 
 def _normalize_hashtag(tag: str) -> str:
     cleaned = tag.strip().replace(" ", "")
@@ -65,23 +68,45 @@ class AccountAgent:
         duration = max(1.0, float(video_duration_sec))
         plan.account_id = self.profile.account_id
 
-        # 1. Clamp and validate kept segments (strictly ascending, non-overlapping).
+        # 1. Clamp and validate kept segments.
         clean_segments: list[VideoSegment] = []
-        last_end = 0.0
-        for seg in sorted(plan.segments, key=lambda s: s.start_sec):
-            start = max(last_end, max(0.0, min(duration, float(seg.start_sec))))
-            end = max(0.0, min(duration, float(seg.end_sec)))
-            if end - start >= 0.2:
-                clean_segments.append(
-                    VideoSegment(
-                        start_sec=round(start, 3),
-                        end_sec=round(end, 3),
-                        zoom_factor=max(1.0, min(1.4, float(seg.zoom_factor))),
-                        crop_x_offset=max(-0.25, min(0.25, float(seg.crop_x_offset))),
-                        reason=seg.reason,
+        if self.profile.creative_mode:
+            for seg in plan.segments[:10]:
+                start = max(0.0, min(duration, float(seg.start_sec)))
+                end = max(0.0, min(duration, float(seg.end_sec)))
+                if end - start >= 0.2:
+                    clean_segments.append(
+                        VideoSegment(
+                            start_sec=round(start, 3),
+                            end_sec=round(end, 3),
+                            zoom_factor=round(max(1.0, min(1.65, float(seg.zoom_factor))), 3),
+                            crop_x_offset=round(max(-0.25, min(0.25, float(seg.crop_x_offset))), 3),
+                            reason=seg.reason,
+                            speed=round(max(0.75, min(1.5, float(seg.speed))), 2),
+                            crop_y_offset=round(max(-0.25, min(0.25, float(seg.crop_y_offset))), 3),
+                            effect=seg.effect if seg.effect in VALID_EFFECTS else "none",
+                        )
                     )
-                )
-                last_end = end
+        else:
+            last_end = 0.0
+            for seg in sorted(plan.segments, key=lambda s: s.start_sec):
+                start = max(last_end, max(0.0, min(duration, float(seg.start_sec))))
+                end = max(0.0, min(duration, float(seg.end_sec)))
+                if end - start >= 0.2:
+                    clean_segments.append(
+                        VideoSegment(
+                            start_sec=round(start, 3),
+                            end_sec=round(end, 3),
+                            zoom_factor=max(1.0, min(1.4, float(seg.zoom_factor))),
+                            crop_x_offset=max(-0.25, min(0.25, float(seg.crop_x_offset))),
+                            reason=seg.reason,
+                            speed=1.0,
+                            crop_y_offset=0.0,
+                            effect="none",
+                        )
+                    )
+                    last_end = end
+
         if not clean_segments:
             clean_segments = [
                 VideoSegment(
@@ -110,7 +135,12 @@ class AccountAgent:
         if self.profile.text_mode == TextMode.CAPTION_ONLY:
             plan.overlays = []
             plan.subtitles = []
+        elif self.profile.text_mode == TextMode.SUBTITLES_ONLY:
+            plan.overlays = []
         else:
+            for ov in plan.overlays:
+                if ov.position not in VALID_OVERLAY_POSITIONS:
+                    ov.position = "top_hook"
             if not plan.overlays:
                 first = plan.segments[0]
                 plan.overlays = [
@@ -144,13 +174,20 @@ class AccountAgent:
                 seen.add(norm.lower())
                 clean_tags.append(norm)
 
-        for pool_tag in self.profile.hashtag_pool:
-            if len(clean_tags) >= 5:
-                break
-            norm = _normalize_hashtag(pool_tag)
-            if norm and norm.lower() not in avoid_tags and norm.lower() not in seen:
-                seen.add(norm.lower())
-                clean_tags.append(norm)
+        if self.profile.creative_mode:
+            clean_tags = clean_tags[:8]
+            if not clean_tags:
+                clean_tags = [
+                    _normalize_hashtag(t) for t in self.profile.hashtag_pool[:5] if t.strip()
+                ]
+        else:
+            for pool_tag in self.profile.hashtag_pool:
+                if len(clean_tags) >= 5:
+                    break
+                norm = _normalize_hashtag(pool_tag)
+                if norm and norm.lower() not in avoid_tags and norm.lower() not in seen:
+                    seen.add(norm.lower())
+                    clean_tags.append(norm)
         plan.hashtags = clean_tags
 
         if not plan.caption.strip():

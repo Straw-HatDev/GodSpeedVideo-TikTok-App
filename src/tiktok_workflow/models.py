@@ -31,6 +31,7 @@ class TextMode(str, Enum):
     """Controls whether on-screen text is rendered onto the video."""
 
     CAPTION_ONLY = "caption_only"
+    SUBTITLES_ONLY = "subtitles_only"
     OVERLAYS_AND_SUBTITLES = "overlays_and_subtitles"
 
 
@@ -81,9 +82,12 @@ class AccountProfile:
     cutting_style: str = "smooth_conversational"
     framing_bias: str = "center_medium"
     keep_original_voice: bool = True
+    creative_mode: bool = False
+    ai_model: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AccountProfile:
+        raw_model = data.get("ai_model")
         return cls(
             account_id=str(data["account_id"]),
             display_name=str(data["display_name"]),
@@ -100,6 +104,8 @@ class AccountProfile:
             cutting_style=str(data.get("cutting_style", "smooth_conversational")),
             framing_bias=str(data.get("framing_bias", "center_medium")),
             keep_original_voice=bool(data.get("keep_original_voice", True)),
+            creative_mode=bool(data.get("creative_mode", False)),
+            ai_model=str(raw_model).strip() if raw_model else None,
         )
 
 
@@ -112,6 +118,9 @@ class VideoSegment:
     zoom_factor: float = 1.0
     crop_x_offset: float = 0.0
     reason: str = ""
+    speed: float = 1.0
+    crop_y_offset: float = 0.0
+    effect: str = "none"
 
     def duration(self) -> float:
         return max(0.0, self.end_sec - self.start_sec)
@@ -127,6 +136,9 @@ class VideoSegment:
             zoom_factor=float(data.get("zoom_factor", 1.0)),
             crop_x_offset=float(data.get("crop_x_offset", 0.0)),
             reason=str(data.get("reason", "")),
+            speed=float(data.get("speed", 1.0)),
+            crop_y_offset=float(data.get("crop_y_offset", 0.0)),
+            effect=str(data.get("effect", "none")),
         )
 
 

@@ -6,7 +6,14 @@ import unittest
 from pathlib import Path
 
 from tiktok_workflow.config import load_accounts_config
-from tiktok_workflow.models import EditPlan, SubtitleCue, TextOverlayCue, VideoSegment
+from tiktok_workflow.models import (
+    AccountProfile,
+    EditPlan,
+    SubtitleCue,
+    TextMode,
+    TextOverlayCue,
+    VideoSegment,
+)
 from tiktok_workflow.subtitles import (
     escape_ass_text,
     format_ass_timestamp,
@@ -59,9 +66,9 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         self.assertIn("Dialogue: 1,0:00:00.00,0:00:03.00,HookOverlay,,0,0,0,,WAIT FOR THIS", ass)
         self.assertIn("Dialogue: 0,0:00:00.50,0:00:02.50,BottomSubtitle,,0,0,0,,Watch how this works", ass)
 
-    def test_ffmpeg_command_respects_caption_only_vs_overlays(self) -> None:
+    def test_ffmpeg_command_respects_text_modes(self) -> None:
         plan = EditPlan(
-            account_id="face_a",
+            account_id="cap_only",
             theme_id="warm_cinematic",
             segments=[
                 VideoSegment(start_sec=0.0, end_sec=5.0, zoom_factor=1.05),
@@ -69,43 +76,113 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
             ],
         )
         ass_path = Path("C:/data/rendered/test.ass")
+        caption_only_profile = AccountProfile(
+            account_id="cap_only",
+            display_name="Caption Only",
+            short_label="CapOnly",
+            content_type="face_talking",
+            text_mode=TextMode.CAPTION_ONLY,
+            persona="Direct",
+            tone="warm",
+            visual_theme_pool=["warm_cinematic"],
+            default_theme_id="warm_cinematic",
+            hashtag_pool=["#storytime"],
+        )
 
-        # Face A: caption_only must NEVER embed ass= filter
-        cmd_face_a = build_ffmpeg_command(
+        # caption_only must NEVER embed ass= filter
+        cmd_cap = build_ffmpeg_command(
             source_path="raw.mp4",
-            output_path="out_a.mp4",
+            output_path="out_cap.mp4",
             edit_plan=plan,
             theme=get_theme("warm_cinematic"),
             ass_path=ass_path,
-            account_profile=self.accounts_cfg.get("face_a"),
+            account_profile=caption_only_profile,
         )
-        fc_a = cmd_face_a[cmd_face_a.index("-filter_complex") + 1]
-        self.assertIn("concat=n=2:v=1:a=1[v_cat][a_cat]", fc_a)
-        self.assertIn("loudnorm=I=-14", fc_a)
-        self.assertNotIn("ass='", fc_a)
+        fc_cap = cmd_cap[cmd_cap.index("-filter_complex") + 1]
+        self.assertIn("concat=n=2:v=1:a=1[v_cat][a_cat]", fc_cap)
+        self.assertIn("loudnorm=I=-14", fc_cap)
+        self.assertNotIn("ass='", fc_cap)
 
-        # Account C: overlays_and_subtitles MUST include escaped ass= filter
-        plan_c = EditPlan(
-            account_id="account_c",
-            theme_id="bold_pop",
-            segments=plan.segments,
-        )
-        cmd_acc_c = build_ffmpeg_command(
-            source_path="raw.mp4",
-            output_path="out_c.mp4",
-            edit_plan=plan_c,
-            theme=get_theme("bold_pop"),
-            ass_path=ass_path,
-            account_profile=self.accounts_cfg.get("account_c"),
-        )
-        fc_c = cmd_acc_c[cmd_acc_c.index("-filter_complex") + 1]
-        self.assertIn("ass='C\\:/data/rendered/test.ass'", fc_c)
+        # SimulaCode (subtitles_only) & Quantum Carrot (overlays_and_subtitles) MUST embed ass= filter
+        for acc_id, theme_id in (("face_a", "warm_cinematic"), ("face_b", "bold_pop")):
+            plan_acc = EditPlan(
+                account_id=acc_id,
+                theme_id=theme_id,
+                segments=plan.segments,
+            )
+            cmd_acc = build_ffmpeg_command(
+                source_path="raw.mp4",
+                output_path=f"out_{acc_id}.mp4",
+                edit_plan=plan_acc,
+                theme=get_theme(theme_id),
+                ass_path=ass_path,
+                account_profile=self.accounts_cfg.get(acc_id),
+            )
+            fc_acc = cmd_acc[cmd_acc.index("-filter_complex") + 1]
+            self.assertIn("ass='C\\:/data/rendered/test.ass'", fc_acc)
+            self.assertEqual(cmd_acc[cmd_acc.index("-filter_threads") + 1], "2")
+            self.assertEqual(cmd_acc[cmd_acc.index("-filter_complex_threads") + 1], "2")
+            self.assertEqual(cmd_acc[cmd_acc.index("-preset") + 1], "veryfast")
+            self.assertIn("threads=2:lookahead_threads=1:rc-lookahead=15", cmd_acc)
         self.assertEqual(escape_ffmpeg_filter_path("C:\\tmp\\a'b.ass"), r"C\:/tmp/a\'b.ass")
-        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-filter_threads") + 1], "2")
-        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-filter_complex_threads") + 1], "2")
-        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-preset") + 1], "veryfast")
-        self.assertIn("threads=2:lookahead_threads=1:rc-lookahead=15", cmd_acc_c)
-        self.assertIn("-threads", cmd_acc_c)
+
+    def test_creative_nonlinear_ffmpeg_and_speed_remapped_ass(self) -> None:
+        segments = [
+            VideoSegment(
+                start_sec=8.0,
+                end_sec=10.0,
+                zoom_factor=1.3,
+                crop_y_offset=-0.1,
+                speed=1.25,
+                effect="bw_noir",
+            ),
+            VideoSegment(
+                start_sec=0.0,
+                end_sec=5.0,
+                zoom_factor=1.1,
+                speed=1.0,
+                effect="dreamy_glow",
+            ),
+        ]
+        plan = EditPlan(
+            account_id="face_b",
+            theme_id="neon_highlight",
+            segments=segments,
+        )
+        cmd = build_ffmpeg_command(
+            source_path="raw.mp4",
+            output_path="creative.mp4",
+            edit_plan=plan,
+            theme=get_theme("neon_highlight"),
+            account_profile=self.accounts_cfg.get("face_b"),
+        )
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        # Nonlinear cold-open segments use per-segment -ss / -t fast-seek inputs instead of trim=
+        self.assertIn("-ss", cmd)
+        self.assertIn("8.000", cmd)
+        self.assertIn("2.000", cmd)
+        self.assertIn("setpts=(PTS-STARTPTS)/1.2500", fc)
+        self.assertIn("atempo=1.2500", fc)
+        self.assertIn("hue=s=0,eq=contrast=1.28:brightness=-0.02", fc)
+        self.assertIn("concat=n=2:v=1:a=1[v_cat][a_cat]", fc)
+
+        # Speed-scaled ASS cue projection + center_impact / lower_callout styles
+        mapped_ov, mapped_sub = remap_cues_to_segments(
+            overlays=[
+                TextOverlayCue(8.0, 9.25, "WAIT FOR IT", position="center_impact"),
+                TextOverlayCue(1.0, 3.0, "NOTE", position="lower_callout"),
+            ],
+            subtitles=[SubtitleCue(0.0, 2.0, "Speed scaled line")],
+            segments=segments,
+        )
+        self.assertAlmostEqual(mapped_ov[0].end_sec, 1.0)  # 1.25s at 1.25x = 1.0s
+        self.assertAlmostEqual(mapped_ov[1].start_sec, 2.6)  # cold open output 1.6s + 1.0s
+        self.assertAlmostEqual(mapped_sub[0].start_sec, 1.6)
+        ass = generate_ass_subtitles(mapped_ov, mapped_sub, theme=get_theme("neon_highlight"))
+        self.assertIn("Style: CenterImpact", ass)
+        self.assertIn("Style: LowerCallout", ass)
+        self.assertIn(r"{\fad(120,120)}WAIT FOR IT", ass)
+        self.assertIn(r"{\fad(120,120)}NOTE", ass)
 
     def test_ffmpeg_command_silent_video_fallback(self) -> None:
         plan = EditPlan(

@@ -81,16 +81,17 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(session.state, SessionStep.SELECT_ACCOUNT)
                 menu1_texts = [btn.text for row in menu1.buttons for btn in row]
+                self.assertIn("Both (SimulaCode & StrawHat-dev)", menu1_texts)
                 self.assertIn("SimulaCode", menu1_texts)
-                self.assertIn("Quantum Carrot", menu1_texts)
-                self.assertTrue(any("StrawHat-dev" in text for text in menu1_texts))
+                self.assertIn("StrawHat-dev", menu1_texts)
+                self.assertIn("Quantum Carrot (Unlimited Creative)", menu1_texts)
                 for row in menu1.buttons:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
-                # Step 2: Select Both Face Accounts
+                # Step 2: Select Both (SimulaCode & StrawHat-dev)
                 menu2 = await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
-                self.assertIn("SimulaCode & Quantum Carrot", menu2.text)
+                self.assertIn("SimulaCode & StrawHat-dev", menu2.text)
 
                 # Step 3: Pick AI Auto-Pick Theme
                 menu3 = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)

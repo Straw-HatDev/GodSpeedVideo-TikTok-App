@@ -31,10 +31,10 @@ def _parse_iso(ts: str) -> datetime:
 def resolve_target_accounts(target_selection: str) -> list[str]:
     """Map Telegram account picker keys to ordered account IDs."""
     mapping = {
-        "both_faces": ["face_a", "face_b"],
+        "both_faces": ["face_a", "account_c"],
         "face_a": ["face_a"],
-        "face_b": ["face_b"],
         "account_c": ["account_c"],
+        "face_b": ["face_b"],
     }
     if target_selection not in mapping:
         raise ValueError(f"Unknown target selection: {target_selection!r}")
@@ -166,12 +166,14 @@ class AgentOrchestrator:
         ):
             plan_b.segments[0].zoom_factor = round(min(1.30, plan_a.segments[0].zoom_factor + 0.12), 2)
 
-        # 5. Enforce caption_only on both face accounts if configured
+        # 5. Enforce text_mode on paired accounts
         for plan in (plan_a, plan_b):
             prof = self.accounts_config.get(plan.account_id)
             if prof.text_mode == TextMode.CAPTION_ONLY:
                 plan.overlays = []
                 plan.subtitles = []
+            elif prof.text_mode == TextMode.SUBTITLES_ONLY:
+                plan.overlays = []
 
         # 6. Staggered posting time
         dt_a = _parse_iso(sched_a)
