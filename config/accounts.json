@@ -3,8 +3,8 @@
   "accounts": {
     "face_a": {
       "account_id": "face_a",
-      "display_name": "Face Account 1 (Warm Storyteller)",
-      "short_label": "Account 1 (Face A)",
+      "display_name": "SimulaCode",
+      "short_label": "SimulaCode",
       "content_type": "face_talking",
       "text_mode": "caption_only",
       "persona": "Direct, authentic, story-driven conversationalist sharing relatable takeaways and behind-the-scenes thoughts.",
@@ -38,8 +38,8 @@
     },
     "face_b": {
       "account_id": "face_b",
-      "display_name": "Face Account 2 (Sharp Analyst)",
-      "short_label": "Account 2 (Face B)",
+      "display_name": "Quantum Carrot",
+      "short_label": "Quantum Carrot",
       "content_type": "face_talking",
       "text_mode": "caption_only",
       "persona": "Fast-paced, contrarian, tactical commentator delivering sharp lessons and bold hot takes.",
@@ -73,8 +73,8 @@
     },
     "account_c": {
       "account_id": "account_c",
-      "display_name": "Account 3 (Dynamic Visual + Captions)",
-      "short_label": "Account 3 (Overlays + Subtitles)",
+      "display_name": "StrawHat-dev",
+      "short_label": "StrawHat-dev",
       "content_type": "general_niche",
       "text_mode": "overlays_and_subtitles",
       "persona": "High-retention visual editor turning raw clips into hook-driven edits with bold on-screen titles and readable burned-in subtitles.",

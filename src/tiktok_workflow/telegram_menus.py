@@ -177,18 +177,21 @@ class MenuEngine:
 
     def _account_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
+        a_label = self.accounts_config.get("face_a").short_label
+        b_label = self.accounts_config.get("face_b").short_label
+        c_label = self.accounts_config.get("account_c").short_label
         return MenuResponse(
             text=(
                 f"Video received ({session.video_duration_sec:.1f}s).\n"
                 "Which TikTok account(s) should edit and schedule this clip?"
             ),
             buttons=[
-                [MenuButton("Both Face Accounts (1 & 2 — Differentiated)", f"acct:{sid}:both_faces")],
+                [MenuButton(f"Both ({a_label} & {b_label})", f"acct:{sid}:both_faces")],
                 [
-                    MenuButton("Account 1 (Face A)", f"acct:{sid}:face_a"),
-                    MenuButton("Account 2 (Face B)", f"acct:{sid}:face_b"),
+                    MenuButton(a_label, f"acct:{sid}:face_a"),
+                    MenuButton(b_label, f"acct:{sid}:face_b"),
                 ],
-                [MenuButton("Account 3 (Overlays + Subtitles)", f"acct:{sid}:account_c")],
+                [MenuButton(f"{c_label} (Overlays + Subtitles)", f"acct:{sid}:account_c")],
             ],
         )
 
@@ -208,20 +211,30 @@ class MenuEngine:
             )
         else:
             profile_a = self.accounts_config.get(account_ids[0])
+            profile_b = self.accounts_config.get(account_ids[1])
             for preset in list_themes_for_account(profile_a):
-                rows.append([MenuButton(f"Face 1: {preset.name} (Face 2 auto-diff)", f"theme:{sid}:{preset.theme_id}")])
+                rows.append(
+                    [
+                        MenuButton(
+                            f"{profile_a.short_label}: {preset.name} ({profile_b.short_label} auto-diff)",
+                            f"theme:{sid}:{preset.theme_id}",
+                        )
+                    ]
+                )
             prompt = (
-                "Selected: Both Face Accounts (1 & 2)\n"
+                f"Selected: Both ({profile_a.short_label} & {profile_b.short_label})\n"
                 "Pick a theme preference or let each agent pick distinct themes automatically:"
             )
         return MenuResponse(text=prompt, buttons=rows)
 
     def _schedule_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
+        b_label = self.accounts_config.get("face_b").short_label
+        stagger_hours = self.accounts_config.min_stagger_hours
         return MenuResponse(
             text=(
                 "When should this be uploaded to your TikTok Drafts / Inbox?\n"
-                "(If Both Face Accounts are selected, Account 2 automatically staggers +3h later.)"
+                f"(If both accounts are selected, {b_label} automatically staggers +{stagger_hours}h later.)"
             ),
             buttons=[
                 [MenuButton("Next Recommended Slot (Auto-Staggered)", f"sched:{sid}:auto")],

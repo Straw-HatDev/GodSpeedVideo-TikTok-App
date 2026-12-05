@@ -119,16 +119,24 @@ class TelegramWorkflowBot:
             )
         return False
 
+    def _account_label(self, account_id: str) -> str:
+        if self.settings.accounts_config is not None and account_id in self.settings.accounts_config.accounts:
+            return self.settings.accounts_config.get(account_id).short_label
+        return account_id
+
     async def _cmd_start(self, update: Any, context: Any) -> None:
         if not await self._guard(update):
             return
+        a_label = self._account_label("face_a")
+        b_label = self._account_label("face_b")
+        c_label = self._account_label("account_c")
         await update.effective_message.reply_text(
             "Send any video from your phone here to start!\n\n"
             "You can route it to:\n"
-            "• Both Face Accounts (Account 1 & Account 2 — uniquely edited & staggered)\n"
-            "• Account 1 (Face A — caption/hashtags only)\n"
-            "• Account 2 (Face B — caption/hashtags only)\n"
-            "• Account 3 (with on-screen hook overlays + subtitles)\n\n"
+            f"• Both ({a_label} & {b_label} — uniquely edited & staggered)\n"
+            f"• {a_label} (caption/hashtags only)\n"
+            f"• {b_label} (caption/hashtags only)\n"
+            f"• {c_label} (with on-screen hook overlays + subtitles)\n\n"
             "Commands: /accounts | /status | /cancel"
         )
 
@@ -163,7 +171,7 @@ class TelegramWorkflowBot:
         lines = ["Recent Video Jobs:\n"]
         for job in jobs:
             lines.append(
-                f"• [{job.status.value}] {job.account_id} ({job.theme_id}) — {job.scheduled_at}"
+                f"• [{job.status.value}] {self._account_label(job.account_id)} ({job.theme_id}) — {job.scheduled_at}"
             )
         await update.effective_message.reply_text("\n".join(lines))
 
@@ -303,7 +311,7 @@ class TelegramWorkflowBot:
                         await context.bot.send_video(
                             chat_id=chat_id,
                             video=fh,
-                            caption=f"Preview: {job.account_id} ({job.theme_id})",
+                            caption=f"Preview: {self._account_label(job.account_id)} ({job.theme_id})",
                             supports_streaming=True,
                             write_timeout=120,
                             read_timeout=120,
