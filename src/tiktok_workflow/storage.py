@@ -8,8 +8,11 @@ import threading
 from pathlib import Path
 
 from tiktok_workflow.models import (
+    AccountPlaybook,
+    EditFeedbackRecord,
     JobStatus,
     OAuthTokenRecord,
+    PostMetricsRecord,
     SessionStep,
     TelegramSession,
     VideoJob,
@@ -97,6 +100,52 @@ class WorkflowStorage:
 
                 CREATE INDEX IF NOT EXISTS idx_telegram_sessions_chat
                 ON telegram_sessions (chat_id, updated_at);
+
+                CREATE TABLE IF NOT EXISTS edit_feedback (
+                    feedback_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    signal_type TEXT NOT NULL,
+                    rating INTEGER,
+                    note TEXT NOT NULL,
+                    before_value TEXT NOT NULL,
+                    after_value TEXT NOT NULL,
+                    theme_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_edit_feedback_account
+                ON edit_feedback (account_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS account_playbooks (
+                    account_id TEXT PRIMARY KEY,
+                    rules_markdown TEXT NOT NULL,
+                    winning_examples_json TEXT NOT NULL,
+                    avoid_patterns_json TEXT NOT NULL,
+                    feedback_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS post_metrics (
+                    metric_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    views INTEGER NOT NULL DEFAULT 0,
+                    likes INTEGER NOT NULL DEFAULT 0,
+                    comments INTEGER NOT NULL DEFAULT 0,
+                    shares INTEGER NOT NULL DEFAULT 0,
+                    avg_watch_sec REAL,
+                    completion_rate_pct REAL,
+                    source TEXT NOT NULL,
+                    notes TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_post_metrics_account
+                ON post_metrics (account_id, recorded_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_post_metrics_job
+                ON post_metrics (job_id, recorded_at DESC);
                 """
             )
 
@@ -479,3 +528,193 @@ class WorkflowStorage:
                 "DELETE FROM telegram_sessions WHERE session_id = ?",
                 (session_id,),
             )
+
+    def list_recent_jobs(
+        self,
+        *,
+        chat_id: int | None = None,
+        account_id: str | None = None,
+        limit: int = 10,
+    ) -> list[VideoJob]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if chat_id is not None:
+            clauses.append("chat_id = ?")
+            params.append(chat_id)
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM video_jobs {where} ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Feedback, Playbooks & Post Metrics (Self-Learning)
+    # ------------------------------------------------------------------
+
+    def save_feedback(self, record: EditFeedbackRecord) -> EditFeedbackRecord:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO edit_feedback (
+                    feedback_id, job_id, account_id, signal_type, rating,
+                    note, before_value, after_value, theme_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.feedback_id,
+                    record.job_id,
+                    record.account_id,
+                    record.signal_type,
+                    record.rating,
+                    record.note,
+                    record.before_value,
+                    record.after_value,
+                    record.theme_id,
+                    record.created_at,
+                ),
+            )
+        return record
+
+    def list_feedback(self, account_id: str, limit: int = 30) -> list[EditFeedbackRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM edit_feedback
+                WHERE account_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (account_id, limit),
+            ).fetchall()
+        return [
+            EditFeedbackRecord(
+                feedback_id=str(r["feedback_id"]),
+                job_id=str(r["job_id"]),
+                account_id=str(r["account_id"]),
+                signal_type=str(r["signal_type"]),
+                rating=int(r["rating"]) if r["rating"] is not None else None,
+                note=str(r["note"]),
+                before_value=str(r["before_value"]),
+                after_value=str(r["after_value"]),
+                theme_id=str(r["theme_id"]),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def save_playbook(self, playbook: AccountPlaybook) -> AccountPlaybook:
+        playbook.updated_at = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO account_playbooks (
+                    account_id, rules_markdown, winning_examples_json,
+                    avoid_patterns_json, feedback_count, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    rules_markdown=excluded.rules_markdown,
+                    winning_examples_json=excluded.winning_examples_json,
+                    avoid_patterns_json=excluded.avoid_patterns_json,
+                    feedback_count=excluded.feedback_count,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    playbook.account_id,
+                    playbook.rules_markdown,
+                    playbook.winning_examples_json,
+                    playbook.avoid_patterns_json,
+                    playbook.feedback_count,
+                    playbook.updated_at,
+                ),
+            )
+        return playbook
+
+    def get_playbook(self, account_id: str) -> AccountPlaybook | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM account_playbooks WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return AccountPlaybook(
+            account_id=str(row["account_id"]),
+            rules_markdown=str(row["rules_markdown"]),
+            winning_examples_json=str(row["winning_examples_json"]),
+            avoid_patterns_json=str(row["avoid_patterns_json"]),
+            feedback_count=int(row["feedback_count"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_post_metrics(self, record: PostMetricsRecord) -> PostMetricsRecord:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO post_metrics (
+                    metric_id, job_id, account_id, views, likes, comments,
+                    shares, avg_watch_sec, completion_rate_pct, source, notes, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.metric_id,
+                    record.job_id,
+                    record.account_id,
+                    record.views,
+                    record.likes,
+                    record.comments,
+                    record.shares,
+                    record.avg_watch_sec,
+                    record.completion_rate_pct,
+                    record.source,
+                    record.notes,
+                    record.recorded_at,
+                ),
+            )
+        return record
+
+    def list_post_metrics(
+        self,
+        *,
+        account_id: str | None = None,
+        job_id: str | None = None,
+        limit: int = 30,
+    ) -> list[PostMetricsRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if job_id is not None:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM post_metrics {where} ORDER BY recorded_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [
+            PostMetricsRecord(
+                metric_id=str(r["metric_id"]),
+                job_id=str(r["job_id"]),
+                account_id=str(r["account_id"]),
+                views=int(r["views"]),
+                likes=int(r["likes"]),
+                comments=int(r["comments"]),
+                shares=int(r["shares"]),
+                avg_watch_sec=float(r["avg_watch_sec"]) if r["avg_watch_sec"] is not None else None,
+                completion_rate_pct=(
+                    float(r["completion_rate_pct"]) if r["completion_rate_pct"] is not None else None
+                ),
+                source=str(r["source"]),
+                notes=str(r["notes"]),
+                recorded_at=str(r["recorded_at"]),
+            )
+            for r in rows
+        ]

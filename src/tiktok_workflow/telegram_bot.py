@@ -37,10 +37,12 @@ class TelegramWorkflowBot:
         settings: AppSettings,
         storage: WorkflowStorage,
         menu_engine: MenuEngine,
+        learning_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.menu_engine = menu_engine
+        self.learning_engine = learning_engine or getattr(menu_engine, "learning_engine", None)
         self.application: Any = None
 
     def is_authorized(self, user_id: int | None) -> bool:
@@ -69,10 +71,13 @@ class TelegramWorkflowBot:
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("accounts", self._cmd_accounts))
         app.add_handler(CommandHandler("status", self._cmd_status))
+        app.add_handler(CommandHandler("brain", self._cmd_brain))
+        app.add_handler(CommandHandler("perf", self._cmd_perf))
         app.add_handler(CommandHandler("cancel", self._cmd_cancel))
         app.add_handler(
             MessageHandler(filters.VIDEO | filters.Document.VIDEO, self._handle_video_message)
         )
+        app.add_handler(MessageHandler(filters.PHOTO, self._handle_photo_message))
         app.add_handler(CallbackQueryHandler(self._handle_callback))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_text))
         self.application = app
@@ -138,7 +143,7 @@ class TelegramWorkflowBot:
             f"• {a_label} (themes, captions, hashtags & bottom subtitles)\n"
             f"• {c_label} (themes, captions, hashtags & bottom subtitles)\n"
             f"• {b_label} (unlimited creative director — full artistic control)\n\n"
-            "Commands: /accounts | /status | /cancel"
+            "Commands: /accounts | /status | /brain | /perf | /cancel"
         )
 
     async def _cmd_accounts(self, update: Any, context: Any) -> None:
@@ -175,6 +180,56 @@ class TelegramWorkflowBot:
                 f"• [{job.status.value}] {self._account_label(job.account_id)} ({job.theme_id}) — {job.scheduled_at}"
             )
         await update.effective_message.reply_text("\n".join(lines))
+
+    async def _cmd_brain(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        if self.settings.accounts_config is None or self.learning_engine is None:
+            await update.effective_message.reply_text("Learning engine is not initialized.")
+            return
+        sections = [
+            self.learning_engine.format_playbook_summary(acc_id)
+            for acc_id in self.settings.accounts_config.accounts
+        ]
+        await update.effective_message.reply_text(
+            "Learned AI Editing Playbooks:\n\n" + "\n\n".join(sections)
+        )
+
+    async def _cmd_perf(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        resp = self.menu_engine.build_perf_picker_menu(update.effective_chat.id)
+        await update.effective_message.reply_text(
+            resp.text, reply_markup=_to_inline_markup(resp)
+        )
+
+    async def _handle_photo_message(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        message = update.effective_message
+        photos = getattr(message, "photo", None)
+        if not photos:
+            return
+        self.settings.ensure_directories()
+        img_path = self.settings.raw_uploads_dir / f"analytics_{uuid.uuid4().hex[:8]}.jpg"
+        try:
+            tg_file = await context.bot.get_file(photos[-1].file_id)
+            await tg_file.download_to_drive(custom_path=str(img_path))
+            resp = await self.menu_engine.handle_analytics_screenshot(
+                update.effective_chat.id, img_path
+            )
+            await message.reply_text(resp.text, reply_markup=_to_inline_markup(resp))
+        except Exception as exc:
+            logger.exception("Analytics screenshot handling failed")
+            await message.reply_text(
+                f"Could not read that screenshot: {exc}\n\n"
+                "You can also run /perf and type your stats manually (e.g. `views 12000 likes 800 completion 40%`)."
+            )
+        finally:
+            try:
+                img_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def _cmd_cancel(self, update: Any, context: Any) -> None:
         if not await self._guard(update):

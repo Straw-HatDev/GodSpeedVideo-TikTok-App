@@ -60,6 +60,8 @@ class SessionStep(str, Enum):
     AWAITING_RESCHEDULE_TIME = "awaiting_reschedule_time"
     SELECT_RETHEME_JOB = "select_retheme_job"
     SELECT_NEW_THEME = "select_new_theme"
+    AWAITING_FEEDBACK_NOTE = "awaiting_feedback_note"
+    AWAITING_PERF_INPUT = "awaiting_perf_input"
     COMPLETED = "completed"
 
 
@@ -293,3 +295,49 @@ class TelegramSession:
     editing_job_id: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass(slots=True)
+class EditFeedbackRecord:
+    """Implicit or explicit creator review feedback for a rendered VideoJob."""
+
+    feedback_id: str
+    job_id: str
+    account_id: str
+    signal_type: str  # approved, cancelled, rated_up, note, caption_edited, theme_changed
+    rating: int | None = None
+    note: str = ""
+    before_value: str = ""
+    after_value: str = ""
+    theme_id: str = ""
+    created_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass(slots=True)
+class AccountPlaybook:
+    """Distilled per-account editing rules and winning examples injected into future prompts."""
+
+    account_id: str
+    rules_markdown: str = ""
+    winning_examples_json: str = "[]"
+    avoid_patterns_json: str = "[]"
+    feedback_count: int = 0
+    updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass(slots=True)
+class PostMetricsRecord:
+    """TikTok post performance snapshot linked to a rendered VideoJob."""
+
+    metric_id: str
+    job_id: str
+    account_id: str
+    views: int = 0
+    likes: int = 0
+    comments: int = 0
+    shares: int = 0
+    avg_watch_sec: float | None = None
+    completion_rate_pct: float | None = None
+    source: str = "manual"
+    notes: str = ""
+    recorded_at: str = field(default_factory=utc_now_iso)

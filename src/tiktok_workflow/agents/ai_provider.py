@@ -267,13 +267,22 @@ class RuleBasedAIProvider:
 
 
 class GeminiVideoAIProvider:
-    """Multimodal Gemini video director using lazy-imported google-genai SDK."""
+    """Multimodal Gemini video director with two-pass Critic refinement and Playbook memory."""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-3.5-flash",
+        *,
+        enable_critic: bool = True,
+        critic_model: str = "gemini-3.5-flash-lite",
+    ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when AI_PROVIDER=gemini")
         self.api_key = api_key
         self.model = model
+        self.enable_critic = enable_critic
+        self.critic_model = critic_model
 
     async def plan_edit(
         self,
@@ -283,6 +292,8 @@ class GeminiVideoAIProvider:
         account: AccountProfile,
         theme_override: str | None = None,
         constraints: DifferentiationConstraints | None = None,
+        playbook_context: str = "",
+        silence_ranges: list[tuple[float, float]] | None = None,
     ) -> EditPlan:
         return await asyncio.to_thread(
             self._plan_edit_sync,
@@ -291,6 +302,8 @@ class GeminiVideoAIProvider:
             account=account,
             theme_override=theme_override,
             constraints=constraints,
+            playbook_context=playbook_context,
+            silence_ranges=silence_ranges,
         )
 
     def _plan_edit_sync(
@@ -301,10 +314,15 @@ class GeminiVideoAIProvider:
         account: AccountProfile,
         theme_override: str | None = None,
         constraints: DifferentiationConstraints | None = None,
+        playbook_context: str = "",
+        silence_ranges: list[tuple[float, float]] | None = None,
     ) -> EditPlan:
+        import logging
         import time
         from google import genai
         from pydantic import BaseModel, Field
+
+        logger = logging.getLogger(__name__)
 
         class _SegmentSchema(BaseModel):
             start_sec: float = Field(description="Start timestamp in seconds of source video.")
@@ -315,7 +333,10 @@ class GeminiVideoAIProvider:
             speed: float = Field(default=1.0, description="Playback speed 0.75-1.5; 1.0 for normal.")
             effect: str = Field(
                 default="none",
-                description="Visual FX: none, bw_noir, dreamy_glow, mirror, vibrant_pop, or vintage_film.",
+                description=(
+                    "Visual FX: none, bw_noir, dreamy_glow, mirror, vibrant_pop, "
+                    "vintage_film, warm_glow, or cinematic_teal."
+                ),
             )
             reason: str = Field(description="Why this segment is kept.")
 
@@ -361,6 +382,8 @@ class GeminiVideoAIProvider:
                 account=account,
                 theme_override=theme_override,
                 constraints=constraints,
+                playbook_context=playbook_context,
+                silence_ranges=silence_ranges,
             )
 
             model_name = account.ai_model or self.model
@@ -377,6 +400,36 @@ class GeminiVideoAIProvider:
                 if getattr(response, "parsed", None) is not None
                 else json.loads(response.text)
             )
+
+            if self.enable_critic:
+                try:
+                    critique_prompt = self._build_critic_prompt(
+                        draft_plan_json=json.dumps(payload, indent=2),
+                        video_duration_sec=video_duration_sec,
+                        account=account,
+                        theme_override=theme_override,
+                        constraints=constraints,
+                        playbook_context=playbook_context,
+                        silence_ranges=silence_ranges,
+                    )
+                    critic_resp = client.models.generate_content(
+                        model=self.critic_model,
+                        contents=critique_prompt,
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": _EditPlanSchema,
+                        },
+                    )
+                    refined = (
+                        critic_resp.parsed.model_dump()
+                        if getattr(critic_resp, "parsed", None) is not None
+                        else json.loads(critic_resp.text)
+                    )
+                    if isinstance(refined, dict) and refined.get("segments"):
+                        payload = refined
+                except Exception:
+                    logger.warning("Critic refinement failed for %s; keeping draft plan", account.account_id, exc_info=True)
+
             payload["account_id"] = account.account_id
             return EditPlan.from_dict(payload)
         finally:
@@ -386,12 +439,45 @@ class GeminiVideoAIProvider:
                 pass
 
     @staticmethod
+    def _build_critic_prompt(
+        *,
+        draft_plan_json: str,
+        video_duration_sec: float,
+        account: AccountProfile,
+        theme_override: str | None,
+        constraints: DifferentiationConstraints | None,
+        playbook_context: str,
+        silence_ranges: list[tuple[float, float]] | None,
+    ) -> str:
+        silence_str = (
+            ", ".join(f"{s:.2f}s-{e:.2f}s" for s, e in silence_ranges)
+            if silence_ranges
+            else "None detected"
+        )
+        memory_block = playbook_context.strip() or "No prior learned playbook yet."
+        return (
+            f"You are the Senior TikTok Quality Critic reviewing a draft EditPlan for '{account.display_name}'.\n"
+            f"Source duration: {video_duration_sec:.2f}s | text_mode: {account.text_mode.value} | "
+            f"creative_mode: {account.creative_mode} | theme_override: {theme_override or 'auto'}\n"
+            f"Detected audio silences to trim around: {silence_str}\n"
+            f"{memory_block}\n\n"
+            "Inspect the draft JSON below and return a polished, strictly valid EditPlan JSON:\n"
+            "1. Ensure the first 2 seconds hook immediately (trim any leading silence or dead air).\n"
+            "2. Keep subtitle cues punchy (<= 7 words per cue) and matching spoken dialogue.\n"
+            "3. Strictly honor learned creator preferences, avoid patterns, and differentiation constraints.\n"
+            "4. Keep valid timestamps within [0, duration]; do not invent unseen speech.\n\n"
+            f"Draft EditPlan JSON:\n{draft_plan_json}\n"
+        )
+
+    @staticmethod
     def _build_prompt(
         *,
         video_duration_sec: float,
         account: AccountProfile,
         theme_override: str | None,
         constraints: DifferentiationConstraints | None,
+        playbook_context: str = "",
+        silence_ranges: list[tuple[float, float]] | None = None,
     ) -> str:
         theme_rule = (
             f"Use exact theme_id '{theme_override}'."
@@ -410,6 +496,15 @@ class GeminiVideoAIProvider:
                 )
 
         diff_block = "\n".join(diff_lines) if diff_lines else "- No external negative constraints."
+        silence_block = ""
+        if silence_ranges:
+            formatted = ", ".join(f"{s:.2f}s-{e:.2f}s" for s, e in silence_ranges[:20])
+            silence_block = (
+                f"\n<DETECTED_SILENCES>\n"
+                f"Detected silent pauses in audio (cut these out cleanly unless intentionally holding tension): {formatted}\n"
+                f"</DETECTED_SILENCES>\n"
+            )
+        memory_block = f"\n{playbook_context.strip()}\n" if playbook_context.strip() else ""
 
         if account.creative_mode:
             return (
@@ -418,7 +513,8 @@ class GeminiVideoAIProvider:
                 f"Tone: {account.tone}\n"
                 f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
                 "You have COMPLETE, UNLIMITED CREATIVE FREEDOM to transform this raw clip into a scroll-stopping, "
-                "high-retention TikTok edit that feels crafted by a top-1% human video editor.\n\n"
+                "high-retention TikTok edit that feels crafted by a top-1% human video editor.\n"
+                f"{silence_block}{memory_block}\n"
                 "Creative Toolkit & Rules:\n"
                 f"- {theme_rule}\n"
                 f"- Nonlinear Storytelling: You are encouraged to re-order segments within [0, {video_duration_sec:.2f}]! "
@@ -427,8 +523,8 @@ class GeminiVideoAIProvider:
                 "- Dynamic Framing & Camera Motion: Vary zoom_factor (1.0–1.65) and crop_x_offset / crop_y_offset (-0.25 to 0.25) "
                 "between cuts for energy and visual rhythm.\n"
                 "- Speed Ramps & Visual FX: Use speed (0.75 slow-mo emphasis up to 1.5 fast-forward montage, 1.0 normal) and "
-                "per-segment effect ('none', 'bw_noir', 'dreamy_glow', 'mirror', 'vibrant_pop', 'vintage_film') tastefully "
-                "on punchlines, transitions, or flashbacks to maximize retention without feeling random.\n"
+                "per-segment effect ('none', 'bw_noir', 'dreamy_glow', 'mirror', 'vibrant_pop', 'vintage_film', 'warm_glow', 'cinematic_teal') "
+                "tastefully on punchlines, transitions, or flashbacks to maximize retention without feeling random.\n"
                 "- Kinetic Overlays & Subtitles: Craft bold, punchy overlays using 'top_hook', 'center_impact', or 'lower_callout' "
                 "with source-video timestamps AND crisp, accurate bottom-screen spoken subtitles (3–6 words per cue).\n"
                 "- Write an unforgettable, native TikTok caption and any relevant hashtags (no restrictions).\n"
@@ -458,7 +554,8 @@ class GeminiVideoAIProvider:
             f"Tone: {account.tone}\n"
             f"Cutting style: {account.cutting_style} | Framing bias: {account.framing_bias}\n"
             f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
-            f"Keep original voice audio intact (do NOT suggest adding background music; user picks trending sounds in TikTok Drafts).\n\n"
+            f"Keep original voice audio intact (do NOT suggest adding background music; user picks trending sounds in TikTok Drafts).\n"
+            f"{silence_block}{memory_block}\n"
             f"Rules:\n"
             f"- Trim dead air, stumbles, awkward pauses, and bad takes into clean ascending jump-cut segments within [0, {video_duration_sec:.2f}].\n"
             f"- Keep speed=1.0, crop_y_offset=0.0, and effect='none' on every segment.\n"
@@ -469,9 +566,19 @@ class GeminiVideoAIProvider:
         )
 
 
-def build_ai_provider(provider_name: str, api_key: str = "", model: str = "gemini-3.5-flash-lite") -> AIProvider:
+def build_ai_provider(
+    provider_name: str,
+    api_key: str = "",
+    model: str = "gemini-3.5-flash",
+    *,
+    enable_critic: bool = True,
+) -> AIProvider:
     """Instantiate the configured AIProvider backend."""
     normalized = provider_name.strip().lower()
     if normalized == "gemini" and api_key:
-        return GeminiVideoAIProvider(api_key=api_key, model=model)
+        return GeminiVideoAIProvider(
+            api_key=api_key,
+            model=model,
+            enable_critic=enable_critic,
+        )
     return RuleBasedAIProvider()

@@ -17,6 +17,10 @@ TIKTOK_AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 TIKTOK_INBOX_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
 TIKTOK_STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
+TIKTOK_VIDEO_LIST_URL = (
+    "https://open.tiktokapis.com/v2/video/list/"
+    "?fields=id,title,create_time,view_count,like_count,comment_count,share_count"
+)
 
 SINGLE_UPLOAD_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_CHUNK_SIZE_BYTES = 10 * 1024 * 1024   # 10 MiB
@@ -133,6 +137,7 @@ class TikTokClient:
         transport: HttpTransport | None = None,
         poll_interval_sec: float = 3.0,
         poll_timeout_sec: float = 180.0,
+        oauth_scope: str = "video.upload",
     ) -> None:
         self.client_key = client_key
         self.client_secret = client_secret
@@ -141,13 +146,14 @@ class TikTokClient:
         self.transport: HttpTransport = transport or HttpxTransport()
         self.poll_interval_sec = poll_interval_sec
         self.poll_timeout_sec = poll_timeout_sec
+        self.oauth_scope = oauth_scope
 
-    def build_authorize_url(self, state: str, scope: str = "video.upload") -> str:
+    def build_authorize_url(self, state: str, scope: str | None = None) -> str:
         """Build the TikTok OAuth v2 authorization URL for a creator account."""
         params = urlencode(
             {
                 "client_key": self.client_key,
-                "scope": scope,
+                "scope": scope or self.oauth_scope,
                 "response_type": "code",
                 "redirect_uri": self.redirect_uri,
                 "state": state,
@@ -327,3 +333,27 @@ class TikTokClient:
             if loop.time() >= deadline:
                 raise TimeoutError(f"Timed out waiting for TikTok draft {publish_id} (last={status})")
             await asyncio.sleep(self.poll_interval_sec)
+
+    async def fetch_user_videos(self, account_id: str, max_count: int = 20) -> list[dict[str, Any]]:
+        """Fetch public video stats via Display API (returns [] if video.list scope isn't granted)."""
+        record = self.storage.get_oauth_token(account_id)
+        if record is None or "video.list" not in record.scope:
+            return []
+
+        access_token = await self.ensure_valid_access_token(account_id)
+        resp = await self.transport.request(
+            "POST",
+            TIKTOK_VIDEO_LIST_URL,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json_body={"max_count": max(1, min(20, int(max_count)))},
+        )
+        payload = resp.json()
+        err = payload.get("error", {})
+        if resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+            raise TikTokAPIError(
+                f"TikTok video list failed ({resp.status_code}): {err or resp.text}"
+            )
+        return list(payload.get("data", {}).get("videos", []))

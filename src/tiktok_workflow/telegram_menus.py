@@ -10,6 +10,7 @@ from pathlib import Path
 
 from tiktok_workflow.agents.orchestrator import AgentOrchestrator, resolve_target_accounts
 from tiktok_workflow.config import AccountsConfig
+from tiktok_workflow.learning import LearningEngine, parse_performance_text
 from tiktok_workflow.models import (
     JobStatus,
     SessionStep,
@@ -149,11 +150,16 @@ class MenuEngine:
         accounts_config: AccountsConfig,
         orchestrator: AgentOrchestrator,
         timezone_name: str = "UTC",
+        learning_engine: LearningEngine | None = None,
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
         self.orchestrator = orchestrator
         self.tz = resolve_timezone(timezone_name)
+        self.learning_engine = learning_engine or LearningEngine(
+            storage=storage,
+            accounts_config=accounts_config,
+        )
 
     def start_video_session(
         self,
@@ -303,9 +309,16 @@ class MenuEngine:
             ],
         )
 
-    def _review_menu(self, session: TelegramSession, jobs: list[VideoJob]) -> MenuResponse:
+    def _review_menu(
+        self,
+        session: TelegramSession,
+        jobs: list[VideoJob],
+        *,
+        send_previews: bool = True,
+        header: str = "AI Edits Ready for Review:",
+    ) -> MenuResponse:
         sid = session.session_id
-        lines = ["AI Edits Ready for Review:\n"]
+        lines = [f"{header}\n"]
         for job in jobs:
             profile = self.accounts_config.get(job.account_id)
             theme_name = get_theme(job.theme_id).name
@@ -321,6 +334,10 @@ class MenuEngine:
             buttons=[
                 [MenuButton("Approve & Schedule", f"rev:{sid}:approve")],
                 [
+                    MenuButton("👍 Great Edit", f"rev:{sid}:rate_up"),
+                    MenuButton("👎 Teach / Note", f"rev:{sid}:rate_down"),
+                ],
+                [
                     MenuButton("Edit Caption/Hashtags", f"rev:{sid}:edit_cap"),
                     MenuButton("Change Theme & Re-render", f"rev:{sid}:retheme"),
                 ],
@@ -330,7 +347,99 @@ class MenuEngine:
                 ],
             ],
             jobs=jobs,
-            should_send_previews=True,
+            should_send_previews=send_previews,
+        )
+
+    def build_perf_picker_menu(self, chat_id: int) -> MenuResponse:
+        recent = self.storage.list_recent_jobs(chat_id=chat_id, limit=8)
+        eligible = [j for j in recent if j.status in (JobStatus.SENT_TO_INBOX, JobStatus.APPROVED)]
+        if not eligible:
+            return MenuResponse(text="No posted or scheduled videos found yet. Send a video first!")
+        rows: list[list[MenuButton]] = []
+        for job in eligible:
+            label = self.accounts_config.get(job.account_id).short_label
+            snippet = job.caption.strip()[:22] or job.theme_id
+            rows.append([MenuButton(f"{label} ({job.theme_id}): {snippet}", f"perf:{job.job_id}")])
+        return MenuResponse(
+            text=(
+                "Which post do you want to log TikTok performance metrics for?\n"
+                "(After picking, reply with stats or send a TikTok Analytics screenshot.)"
+            ),
+            buttons=rows,
+        )
+
+    async def _start_perf_input_for_job(self, job_id: str) -> MenuResponse:
+        job = self.storage.get_job(job_id)
+        if job is None:
+            return MenuResponse(text="Job not found.")
+        sess = TelegramSession(
+            session_id=uuid.uuid4().hex[:10],
+            chat_id=job.chat_id,
+            user_id=job.user_id,
+            source_video_path=job.source_video_path,
+            video_duration_sec=30.0,
+            state=SessionStep.AWAITING_PERF_INPUT,
+            editing_job_id=job.job_id,
+        )
+        self.storage.save_session(sess)
+        label = self.accounts_config.get(job.account_id).short_label
+        return MenuResponse(
+            text=(
+                f"Logging analytics for {label} [{job.theme_id}]:\n"
+                "Reply with stats (e.g. `views 12.5k likes 840 comments 35 shares 60 watch 14.2s completion 41%`) "
+                "OR send a TikTok Analytics screenshot photo right here."
+            )
+        )
+
+    async def handle_analytics_screenshot(self, chat_id: int, image_path: Path) -> MenuResponse:
+        """Read a TikTok Analytics screenshot, attach stats to the target job, and refresh playbook."""
+        latest = self.storage.get_latest_session_for_chat(chat_id)
+        target_job: VideoJob | None = None
+        if latest and latest.state == SessionStep.AWAITING_PERF_INPUT and latest.editing_job_id:
+            target_job = self.storage.get_job(latest.editing_job_id)
+
+        if target_job is None:
+            recent = self.storage.list_recent_jobs(chat_id=chat_id, limit=10)
+            for candidate in recent:
+                if candidate.status in (JobStatus.SENT_TO_INBOX, JobStatus.APPROVED):
+                    target_job = candidate
+                    break
+
+        if target_job is None:
+            return MenuResponse(
+                text="No scheduled or posted video found yet. Send a video first before logging analytics."
+            )
+
+        extracted = await self.learning_engine.extract_metrics_from_screenshot(image_path)
+        rec = await self.learning_engine.record_metrics(
+            job_id=target_job.job_id,
+            account_id=target_job.account_id,
+            views=extracted["views"],
+            likes=extracted["likes"],
+            comments=extracted["comments"],
+            shares=extracted["shares"],
+            avg_watch_sec=extracted.get("avg_watch_sec"),
+            completion_rate_pct=extracted.get("completion_rate_pct"),
+            source="screenshot",
+            notes=extracted.get("notes", ""),
+            use_ai_reflection=bool(self.learning_engine.api_key),
+        )
+        if latest and latest.state == SessionStep.AWAITING_PERF_INPUT:
+            latest.editing_job_id = None
+            latest.state = SessionStep.COMPLETED
+            self.storage.save_session(latest)
+
+        label = self.accounts_config.get(target_job.account_id).short_label
+        comp = f" | Completion: {rec.completion_rate_pct:.1f}%" if rec.completion_rate_pct is not None else ""
+        watch = f" | Avg Watch: {rec.avg_watch_sec:.1f}s" if rec.avg_watch_sec is not None else ""
+        note_line = f"\nTakeaway: {rec.notes}" if rec.notes else ""
+        return MenuResponse(
+            text=(
+                f"Logged screenshot analytics for {label} [{target_job.theme_id}]!\n"
+                f"Views: {rec.views:,} | Likes: {rec.likes:,} | Comments: {rec.comments:,} | Shares: {rec.shares:,}"
+                f"{watch}{comp}{note_line}\n\n"
+                "Playbook updated for future edits! Run /brain to inspect."
+            )
         )
 
     async def handle_callback(
@@ -341,6 +450,8 @@ class MenuEngine:
         now_utc: datetime | None = None,
     ) -> MenuResponse:
         parts = callback_data.split(":")
+        if len(parts) >= 2 and parts[0] == "perf":
+            return await self._start_perf_input_for_job(parts[1])
         if len(parts) < 3:
             return MenuResponse(text="Invalid menu action.")
 
@@ -390,9 +501,18 @@ class MenuEngine:
         if action == "rev":
             sub = parts[2]
             jobs = self._load_session_jobs(session)
+            use_ai = bool(self.learning_engine.api_key)
             if sub == "approve":
                 for job in jobs:
                     self.storage.update_job_status(job.job_id, JobStatus.APPROVED)
+                    await self.learning_engine.record_feedback(
+                        job_id=job.job_id,
+                        account_id=job.account_id,
+                        signal_type="approved",
+                        rating=1,
+                        theme_id=job.theme_id,
+                        use_ai_reflection=use_ai,
+                    )
                 session.state = SessionStep.COMPLETED
                 self.storage.save_session(session)
                 updated_jobs = self._load_session_jobs(session)
@@ -411,9 +531,56 @@ class MenuEngine:
             if sub == "cancel":
                 for job in jobs:
                     self.storage.update_job_status(job.job_id, JobStatus.CANCELLED)
+                    await self.learning_engine.record_feedback(
+                        job_id=job.job_id,
+                        account_id=job.account_id,
+                        signal_type="cancelled",
+                        rating=-1,
+                        theme_id=job.theme_id,
+                        use_ai_reflection=False,
+                    )
                 session.state = SessionStep.COMPLETED
                 self.storage.save_session(session)
                 return MenuResponse(text="Cancelled. No drafts were scheduled.")
+
+            if sub == "rate_up":
+                for job in jobs:
+                    await self.learning_engine.record_feedback(
+                        job_id=job.job_id,
+                        account_id=job.account_id,
+                        signal_type="rated_up",
+                        rating=1,
+                        theme_id=job.theme_id,
+                        use_ai_reflection=use_ai,
+                    )
+                return self._review_menu(
+                    session,
+                    jobs,
+                    send_previews=False,
+                    header="Saved 👍 feedback — agents updated their playbook!",
+                )
+
+            if sub == "rate_down":
+                if len(jobs) == 1:
+                    session.editing_job_id = jobs[0].job_id
+                    session.state = SessionStep.AWAITING_FEEDBACK_NOTE
+                    self.storage.save_session(session)
+                    label = self.accounts_config.get(jobs[0].account_id).short_label
+                    return MenuResponse(
+                        text=(
+                            f"Tell {label} what to improve next time "
+                            "(e.g. 'tighter jump cuts, less zoom, punchier hook'):"
+                        )
+                    )
+                rows = [
+                    [MenuButton(self.accounts_config.get(j.account_id).short_label, f"jobfb:{sid}:{j.job_id}")]
+                    for j in jobs
+                ]
+                rows.append([MenuButton("All accounts in this batch", f"jobfb:{sid}:all")])
+                return MenuResponse(
+                    text="Which account do you want to leave improvement feedback for?",
+                    buttons=rows,
+                )
 
             if sub == "edit_cap":
                 if len(jobs) == 1:
@@ -465,6 +632,20 @@ class MenuEngine:
                     ],
                 )
 
+        if action == "jobfb":
+            target = parts[2]
+            session.editing_job_id = target
+            session.state = SessionStep.AWAITING_FEEDBACK_NOTE
+            self.storage.save_session(session)
+            if target == "all":
+                label = "all accounts in this batch"
+            else:
+                job = self.storage.get_job(target)
+                label = self.accounts_config.get(job.account_id).short_label if job else target
+            return MenuResponse(
+                text=f"Send your improvement note for {label} (e.g. 'shorter hook, tighter cuts'):"
+            )
+
         if action == "jobcap":
             job_id = parts[2]
             session.editing_job_id = job_id
@@ -495,7 +676,18 @@ class MenuEngine:
             job = self.storage.get_job(job_id)
             if job is None:
                 return MenuResponse(text="Job not found.")
+            old_theme = job.theme_id
             await self.orchestrator.rerender_job_with_theme(job, new_theme_id, render=render)
+            await self.learning_engine.record_feedback(
+                job_id=job.job_id,
+                account_id=job.account_id,
+                signal_type="theme_changed",
+                rating=0,
+                before_value=old_theme,
+                after_value=new_theme_id,
+                theme_id=new_theme_id,
+                use_ai_reflection=bool(self.learning_engine.api_key),
+            )
             session.state = SessionStep.REVIEW
             self.storage.save_session(session)
             return self._review_menu(session, self._load_session_jobs(session))
@@ -527,7 +719,7 @@ class MenuEngine:
         render: bool = True,
         now_utc: datetime | None = None,
     ) -> MenuResponse | None:
-        """Handle text replies when a session expects custom time or caption editing."""
+        """Handle text replies when a session expects custom time, caption edit, note, or stats."""
         session = self.storage.get_latest_session_for_chat(chat_id)
         if session is None:
             return None
@@ -544,12 +736,23 @@ class MenuEngine:
             job = self.storage.get_job(session.editing_job_id)
             if job is None:
                 return MenuResponse(text="Job not found.")
+            before_copy = job.full_caption()
             caption, tags = parse_caption_and_hashtags(text)
             if caption:
                 job.caption = caption
             if tags:
                 job.hashtags = tags
             self.storage.save_job(job)
+            await self.learning_engine.record_feedback(
+                job_id=job.job_id,
+                account_id=job.account_id,
+                signal_type="caption_edited",
+                rating=0,
+                before_value=before_copy,
+                after_value=job.full_caption(),
+                theme_id=job.theme_id,
+                use_ai_reflection=bool(self.learning_engine.api_key),
+            )
             session.editing_job_id = None
             session.state = SessionStep.REVIEW
             self.storage.save_session(session)
@@ -569,6 +772,80 @@ class MenuEngine:
             session.state = SessionStep.REVIEW
             self.storage.save_session(session)
             return self._review_menu(session, self._load_session_jobs(session))
+
+        if session.state == SessionStep.AWAITING_FEEDBACK_NOTE and session.editing_job_id:
+            note_text = text.strip()
+            if not note_text:
+                return MenuResponse(
+                    text="Send a short note describing what to improve (e.g. 'shorter hook, tighter cuts')."
+                )
+            jobs = self._load_session_jobs(session)
+            target_jobs = (
+                jobs
+                if session.editing_job_id == "all"
+                else [j for j in [self.storage.get_job(session.editing_job_id)] if j is not None]
+            )
+            if not target_jobs:
+                return MenuResponse(text="Job not found.")
+            use_ai = bool(self.learning_engine.api_key)
+            for j in target_jobs:
+                await self.learning_engine.record_feedback(
+                    job_id=j.job_id,
+                    account_id=j.account_id,
+                    signal_type="note",
+                    rating=-1,
+                    note=note_text,
+                    theme_id=j.theme_id,
+                    use_ai_reflection=use_ai,
+                )
+            session.editing_job_id = None
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(
+                session,
+                self._load_session_jobs(session),
+                send_previews=False,
+                header="Saved your note! Agents updated their playbook:",
+            )
+
+        if session.state == SessionStep.AWAITING_PERF_INPUT and session.editing_job_id:
+            job = self.storage.get_job(session.editing_job_id)
+            if job is None:
+                return MenuResponse(text="Job not found.")
+            try:
+                metrics = parse_performance_text(text)
+            except ValueError as exc:
+                return MenuResponse(text=str(exc))
+            rec = await self.learning_engine.record_metrics(
+                job_id=job.job_id,
+                account_id=job.account_id,
+                views=metrics["views"],
+                likes=metrics["likes"],
+                comments=metrics["comments"],
+                shares=metrics["shares"],
+                avg_watch_sec=metrics["avg_watch_sec"],
+                completion_rate_pct=metrics["completion_rate_pct"],
+                source="manual",
+                use_ai_reflection=bool(self.learning_engine.api_key),
+            )
+            session.editing_job_id = None
+            session.state = SessionStep.COMPLETED
+            self.storage.save_session(session)
+            label = self.accounts_config.get(job.account_id).short_label
+            comp = (
+                f" | Completion: {rec.completion_rate_pct:.1f}%"
+                if rec.completion_rate_pct is not None
+                else ""
+            )
+            watch = f" | Avg Watch: {rec.avg_watch_sec:.1f}s" if rec.avg_watch_sec is not None else ""
+            return MenuResponse(
+                text=(
+                    f"Logged analytics for {label} [{job.theme_id}]!\n"
+                    f"Views: {rec.views:,} | Likes: {rec.likes:,} | Comments: {rec.comments:,} | Shares: {rec.shares:,}"
+                    f"{watch}{comp}\n\n"
+                    "Playbook updated for future edits! Run /brain to inspect."
+                )
+            )
 
         return None
 

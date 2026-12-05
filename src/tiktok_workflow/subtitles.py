@@ -89,10 +89,28 @@ def remap_cues_to_segments(
     return mapped_overlays, mapped_subtitles
 
 
+def format_karaoke_ass_text(text: str, duration_sec: float) -> str:
+    """Build word-by-word ASS karaoke fill tags ({\\kf}) across duration_sec."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    words = cleaned.split()
+    if not words:
+        return escape_ass_text(text)
+
+    total_cs = max(len(words) * 8, int(round(max(0.2, float(duration_sec)) * 100)))
+    base_cs, rem = divmod(total_cs, len(words))
+    parts: list[str] = []
+    for idx, word in enumerate(words):
+        cs = base_cs + (1 if idx < rem else 0)
+        parts.append(rf"{{\kf{cs}}}{escape_ass_text(word)}")
+    return " ".join(parts)
+
+
 def generate_ass_subtitles(
     overlays: list[TextOverlayCue],
     subtitles: list[SubtitleCue],
     theme: ThemePreset | None = None,
+    *,
+    highlight_words: bool = False,
 ) -> str:
     """Build a complete ASS script sized for 1080x1920 TikTok vertical video."""
     preset = theme or get_theme("bold_pop")
@@ -135,6 +153,11 @@ def generate_ass_subtitles(
                 f"&H000000FF,{preset.subtitle_outline_ass},&H80000000,-1,0,0,0,"
                 "100,100,0,0,1,4,2,2,90,160,420,1"
             ),
+            (
+                f"Style: KaraokeSubtitle,{preset.font_name},60,&H0000E5FF,"
+                f"&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,"
+                "100,100,0,0,1,5,2,2,90,160,420,1"
+            ),
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -166,8 +189,14 @@ def generate_ass_subtitles(
             continue
         start = format_ass_timestamp(sub.start_sec)
         end = format_ass_timestamp(sub.end_sec)
+        if highlight_words:
+            sub_style = "KaraokeSubtitle"
+            sub_text = format_karaoke_ass_text(sub.text, sub.end_sec - sub.start_sec)
+        else:
+            sub_style = "BottomSubtitle"
+            sub_text = escape_ass_text(sub.text)
         events.append(
-            f"Dialogue: 0,{start},{end},BottomSubtitle,,0,0,0,,{escape_ass_text(sub.text)}"
+            f"Dialogue: 0,{start},{end},{sub_style},,0,0,0,,{sub_text}"
         )
 
     return header + "\n" + "\n".join(events) + ("\n" if events else "")

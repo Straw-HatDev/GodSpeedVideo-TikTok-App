@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -37,6 +38,8 @@ EFFECT_FILTERS: dict[str, str] = {
     "mirror": "hflip",
     "vibrant_pop": "eq=contrast=1.20:saturation=1.42",
     "vintage_film": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+    "warm_glow": "eq=brightness=0.03:contrast=1.12:saturation=1.25,colorbalance=rs=0.05:rh=0.08:bh=-0.05",
+    "cinematic_teal": "eq=contrast=1.16:saturation=1.08,colorbalance=rs=-0.04:bs=0.06:rh=0.05:bh=-0.02",
 }
 
 
@@ -242,6 +245,50 @@ def probe_has_audio(source_path: str | Path) -> bool:
         return True
 
 
+def parse_silencedetect_stderr(stderr_text: str) -> list[tuple[float, float]]:
+    """Parse FFmpeg silencedetect log output into (start_sec, end_sec) tuples."""
+    ranges: list[tuple[float, float]] = []
+    pending_start: float | None = None
+    for line in stderr_text.splitlines():
+        start_m = re.search(r"silence_start:\s*([-+]?\d+(?:\.\d+)?)", line)
+        if start_m:
+            pending_start = max(0.0, float(start_m.group(1)))
+            continue
+        end_m = re.search(r"silence_end:\s*([-+]?\d+(?:\.\d+)?)", line)
+        if end_m and pending_start is not None:
+            end_val = float(end_m.group(1))
+            if end_val > pending_start + 0.1:
+                ranges.append((round(pending_start, 3), round(end_val, 3)))
+            pending_start = None
+    return ranges
+
+
+def detect_silences(
+    source_path: str | Path,
+    *,
+    noise_db: str = "-32dB",
+    min_duration: float = 0.35,
+) -> list[tuple[float, float]]:
+    """Run FFmpeg silencedetect and return silent pause ranges, or [] if unavailable."""
+    cmd = [
+        "ffmpeg",
+        "-threads",
+        "2",
+        "-i",
+        str(source_path),
+        "-af",
+        f"silencedetect=noise={noise_db}:d={min_duration:.2f}",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return parse_silencedetect_stderr(proc.stderr or "")
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+        return []
+
+
 def probe_video_duration(source_path: str | Path, default_sec: float = 30.0) -> float:
     """Return video duration in seconds via ffprobe, or default_sec if unavailable."""
     cmd = [
@@ -284,7 +331,12 @@ def prepare_ass_file(
         subtitles,
         edit_plan.segments,
     )
-    ass_text = generate_ass_subtitles(mapped_overlays, mapped_subtitles, theme=theme)
+    ass_text = generate_ass_subtitles(
+        mapped_overlays,
+        mapped_subtitles,
+        theme=theme,
+        highlight_words=account_profile.creative_mode,
+    )
     target = Path(ass_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(ass_text, encoding="utf-8")

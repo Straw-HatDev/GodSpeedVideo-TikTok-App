@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
@@ -15,7 +16,16 @@ from tiktok_workflow.models import (
 )
 from tiktok_workflow.themes import THEMES
 
-VALID_EFFECTS = {"none", "bw_noir", "dreamy_glow", "mirror", "vibrant_pop", "vintage_film"}
+VALID_EFFECTS = {
+    "none",
+    "bw_noir",
+    "dreamy_glow",
+    "mirror",
+    "vibrant_pop",
+    "vintage_film",
+    "warm_glow",
+    "cinematic_teal",
+}
 VALID_OVERLAY_POSITIONS = {"top_hook", "center_impact", "lower_callout"}
 
 
@@ -42,14 +52,29 @@ class AccountAgent:
         video_duration_sec: float,
         theme_override: str | None = None,
         constraints: DifferentiationConstraints | None = None,
+        playbook_context: str = "",
+        silence_ranges: list[tuple[float, float]] | None = None,
     ) -> EditPlan:
-        plan = await self.ai_provider.plan_edit(
-            video_path=video_path,
-            video_duration_sec=video_duration_sec,
-            account=self.profile,
-            theme_override=theme_override,
-            constraints=constraints,
-        )
+        kwargs: dict[str, object] = {
+            "video_path": video_path,
+            "video_duration_sec": video_duration_sec,
+            "account": self.profile,
+            "theme_override": theme_override,
+            "constraints": constraints,
+        }
+        try:
+            params = inspect.signature(self.ai_provider.plan_edit).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_var_kw or "playbook_context" in params:
+                kwargs["playbook_context"] = playbook_context
+            if accepts_var_kw or "silence_ranges" in params:
+                kwargs["silence_ranges"] = silence_ranges
+        except (TypeError, ValueError):
+            pass
+
+        plan = await self.ai_provider.plan_edit(**kwargs)  # type: ignore[arg-type]
         return self._sanitize_plan(
             plan=plan,
             video_duration_sec=video_duration_sec,

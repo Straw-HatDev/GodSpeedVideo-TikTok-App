@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
 from tiktok_workflow.agents.base_agent import AccountAgent
@@ -18,7 +20,10 @@ from tiktok_workflow.models import (
     utc_now,
 )
 from tiktok_workflow.storage import WorkflowStorage
-from tiktok_workflow.video_editor import render_video
+from tiktok_workflow.video_editor import detect_silences, render_video
+
+if TYPE_CHECKING:
+    from tiktok_workflow.learning import LearningEngine
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -52,11 +57,13 @@ class AgentOrchestrator:
         ai_provider: AIProvider,
         storage: WorkflowStorage | None = None,
         rendered_dir: Path | str = Path("data/rendered"),
+        learning_engine: LearningEngine | None = None,
     ) -> None:
         self.accounts_config = accounts_config
         self.ai_provider = ai_provider
         self.storage = storage
         self.rendered_dir = Path(rendered_dir)
+        self.learning_engine = learning_engine
         self.agents: dict[str, AccountAgent] = {
             account_id: AccountAgent(profile=profile, ai_provider=ai_provider)
             for account_id, profile in accounts_config.accounts.items()
@@ -80,6 +87,11 @@ class AgentOrchestrator:
         account_ids = resolve_target_accounts(target_selection)
         base_dt = _parse_iso(base_scheduled_at) if base_scheduled_at else utc_now() + timedelta(minutes=15)
         min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
+        silence_ranges = (
+            await asyncio.to_thread(detect_silences, video_path)
+            if video_path.exists()
+            else None
+        )
 
         results: list[tuple[EditPlan, str]] = []
         primary_plan: EditPlan | None = None
@@ -105,11 +117,18 @@ class AgentOrchestrator:
                     if apply_override == primary_plan.theme_id:
                         apply_override = None
 
+            playbook_ctx = (
+                self.learning_engine.build_prompt_context(account_id)
+                if self.learning_engine is not None
+                else ""
+            )
             plan = await agent.generate_plan(
                 video_path=video_path,
                 video_duration_sec=video_duration_sec,
                 theme_override=apply_override,
                 constraints=constraints,
+                playbook_context=playbook_ctx,
+                silence_ranges=silence_ranges,
             )
 
             sched_dt = base_dt

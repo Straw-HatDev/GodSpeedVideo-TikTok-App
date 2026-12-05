@@ -7,12 +7,15 @@ import html
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from tiktok_workflow.config import AccountsConfig
 from tiktok_workflow.models import AccountProfile, JobStatus, VideoJob, utc_now
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import TikTokClient
+
+if TYPE_CHECKING:
+    from tiktok_workflow.learning import LearningEngine
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,8 @@ class DraftScheduler:
         notify_callback: NotifyCallback | None = None,
         poll_interval_seconds: int = 30,
         max_retries: int = 3,
+        learning_engine: LearningEngine | None = None,
+        metrics_sync_interval_seconds: int = 21600,
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
@@ -70,6 +75,9 @@ class DraftScheduler:
         self.notify_callback = notify_callback
         self.poll_interval_seconds = max(1, int(poll_interval_seconds))
         self.max_retries = max(1, int(max_retries))
+        self.learning_engine = learning_engine
+        self.metrics_sync_interval_seconds = max(60, int(metrics_sync_interval_seconds))
+        self._last_metrics_sync: datetime | None = None
 
     async def run_once(self, now: datetime | None = None) -> list[VideoJob]:
         """Process all currently due approved jobs once and return updated job objects."""
@@ -159,11 +167,83 @@ class DraftScheduler:
             # Never fail an already-completed TikTok Inbox upload on notification error.
             logger.exception("Failed to send Telegram notification to chat %s", chat_id)
 
+    async def sync_tiktok_metrics_once(self) -> int:
+        """Pull stats from TikTok Display API (video.list) when granted and link to recent jobs."""
+        if self.learning_engine is None:
+            return 0
+
+        synced = 0
+        for account_id in self.storage.list_connected_accounts():
+            tok = self.storage.get_oauth_token(account_id)
+            if tok is None or "video.list" not in tok.scope:
+                continue
+            try:
+                videos = await self.tiktok_client.fetch_user_videos(account_id, max_count=20)
+            except Exception:
+                logger.warning("Failed to fetch TikTok video metrics for %s", account_id, exc_info=True)
+                continue
+            if not videos:
+                continue
+
+            recent_jobs = [
+                j
+                for j in self.storage.list_recent_jobs(account_id=account_id, limit=25)
+                if j.status == JobStatus.SENT_TO_INBOX
+            ]
+            for vid in videos:
+                title = str(vid.get("title") or "").strip().lower()
+                matched_job: VideoJob | None = None
+                if title:
+                    for j in recent_jobs:
+                        cap_low = j.caption.strip().lower()
+                        if cap_low and (cap_low[:28] in title or title[:28] in cap_low):
+                            matched_job = j
+                            break
+                if matched_job is None and len(recent_jobs) == 1:
+                    matched_job = recent_jobs[0]
+                if matched_job is None:
+                    continue
+
+                views = int(vid.get("view_count") or 0)
+                likes = int(vid.get("like_count") or 0)
+                comments = int(vid.get("comment_count") or 0)
+                shares = int(vid.get("share_count") or 0)
+                existing = self.storage.list_post_metrics(job_id=matched_job.job_id, limit=1)
+                if existing and (
+                    existing[0].views == views
+                    and existing[0].likes == likes
+                    and existing[0].comments == comments
+                    and existing[0].shares == shares
+                ):
+                    continue
+
+                await self.learning_engine.record_metrics(
+                    job_id=matched_job.job_id,
+                    account_id=account_id,
+                    views=views,
+                    likes=likes,
+                    comments=comments,
+                    shares=shares,
+                    source="tiktok_api",
+                    notes=f"TikTok video {vid.get('id', '')}".strip(),
+                )
+                synced += 1
+        return synced
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
-        """Continuously dispatch due jobs until stop_event is set."""
+        """Continuously dispatch due jobs and periodically sync TikTok video metrics."""
         while not stop_event.is_set():
             try:
                 await self.run_once()
+                if self.learning_engine is not None:
+                    now = utc_now()
+                    if (
+                        self._last_metrics_sync is None
+                        or (now - self._last_metrics_sync).total_seconds()
+                        >= self.metrics_sync_interval_seconds
+                    ):
+                        await self.sync_tiktok_metrics_once()
+                        self._last_metrics_sync = now
             except Exception:
                 logger.exception("Scheduler poll iteration failed")
             try:

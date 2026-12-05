@@ -8,6 +8,7 @@ import signal
 
 from tiktok_workflow.agents import AgentOrchestrator, build_ai_provider
 from tiktok_workflow.config import AppSettings, load_settings
+from tiktok_workflow.learning import LearningEngine
 from tiktok_workflow.scheduler import DraftScheduler
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_bot import TelegramWorkflowBot
@@ -46,29 +47,39 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         cfg.ai_provider,
         api_key=cfg.gemini_api_key,
         model=cfg.gemini_model,
+        enable_critic=cfg.enable_critic_pass,
+    )
+    learning_engine = LearningEngine(
+        storage=storage,
+        accounts_config=cfg.accounts_config,
+        api_key=cfg.gemini_api_key,
     )
     orchestrator = AgentOrchestrator(
         accounts_config=cfg.accounts_config,
         ai_provider=ai_provider,
         storage=storage,
         rendered_dir=cfg.rendered_dir,
+        learning_engine=learning_engine,
     )
     tiktok_client = TikTokClient(
         client_key=cfg.tiktok_client_key,
         client_secret=cfg.tiktok_client_secret,
         redirect_uri=cfg.tiktok_redirect_uri,
         storage=storage,
+        oauth_scope=cfg.tiktok_oauth_scope,
     )
     menu_engine = MenuEngine(
         storage=storage,
         accounts_config=cfg.accounts_config,
         orchestrator=orchestrator,
         timezone_name=cfg.default_timezone,
+        learning_engine=learning_engine,
     )
     bot = TelegramWorkflowBot(
         settings=cfg,
         storage=storage,
         menu_engine=menu_engine,
+        learning_engine=learning_engine,
     )
     scheduler = DraftScheduler(
         storage=storage,
@@ -77,6 +88,7 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         notify_callback=bot.send_notification if cfg.telegram_bot_token else None,
         poll_interval_seconds=cfg.scheduler_poll_seconds,
         max_retries=cfg.max_job_retries,
+        learning_engine=learning_engine,
     )
     web_app = create_web_app(
         storage=storage,
