@@ -65,10 +65,11 @@ class AccountAgent:
         duration = max(1.0, float(video_duration_sec))
         plan.account_id = self.profile.account_id
 
-        # 1. Clamp and validate kept segments.
+        # 1. Clamp and validate kept segments (strictly ascending, non-overlapping).
         clean_segments: list[VideoSegment] = []
+        last_end = 0.0
         for seg in sorted(plan.segments, key=lambda s: s.start_sec):
-            start = max(0.0, min(duration, float(seg.start_sec)))
+            start = max(last_end, max(0.0, min(duration, float(seg.start_sec))))
             end = max(0.0, min(duration, float(seg.end_sec)))
             if end - start >= 0.2:
                 clean_segments.append(
@@ -80,6 +81,7 @@ class AccountAgent:
                         reason=seg.reason,
                     )
                 )
+                last_end = end
         if not clean_segments:
             clean_segments = [
                 VideoSegment(

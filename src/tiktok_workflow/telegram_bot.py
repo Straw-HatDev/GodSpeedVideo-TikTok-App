@@ -305,6 +305,8 @@ class TelegramWorkflowBot:
                             video=fh,
                             caption=f"Preview: {job.account_id} ({job.theme_id})",
                             supports_streaming=True,
+                            write_timeout=120,
+                            read_timeout=120,
                         )
         await context.bot.send_message(
             chat_id=chat_id,

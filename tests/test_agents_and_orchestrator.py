@@ -148,6 +148,32 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
+    async def test_overlapping_segments_are_clamped_ascending(self) -> None:
+        class OverlappingProvider:
+            async def plan_edit(self, **kwargs):
+                return EditPlan(
+                    account_id="face_a",
+                    theme_id="warm_cinematic",
+                    segments=[
+                        VideoSegment(start_sec=0.0, end_sec=6.0),
+                        VideoSegment(start_sec=4.0, end_sec=10.0),
+                        VideoSegment(start_sec=9.9, end_sec=10.0),  # collapses to <0.2s after clamping
+                    ],
+                    caption="Test",
+                    hashtags=["#storytime"],
+                )
+
+        agent = AccountAgent(
+            profile=self.accounts_cfg.get("face_a"),
+            ai_provider=OverlappingProvider(),
+        )
+        plan = await agent.generate_plan(video_path=Path("clip.mp4"), video_duration_sec=12.0)
+        self.assertEqual(len(plan.segments), 2)
+        self.assertEqual(plan.segments[0].start_sec, 0.0)
+        self.assertEqual(plan.segments[0].end_sec, 6.0)
+        self.assertEqual(plan.segments[1].start_sec, 6.0)
+        self.assertEqual(plan.segments[1].end_sec, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

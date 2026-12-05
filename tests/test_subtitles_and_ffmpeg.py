@@ -101,6 +101,11 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         fc_c = cmd_acc_c[cmd_acc_c.index("-filter_complex") + 1]
         self.assertIn("ass='C\\:/data/rendered/test.ass'", fc_c)
         self.assertEqual(escape_ffmpeg_filter_path("C:\\tmp\\a'b.ass"), r"C\:/tmp/a\'b.ass")
+        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-filter_threads") + 1], "2")
+        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-filter_complex_threads") + 1], "2")
+        self.assertEqual(cmd_acc_c[cmd_acc_c.index("-preset") + 1], "veryfast")
+        self.assertIn("threads=2:lookahead_threads=1:rc-lookahead=15", cmd_acc_c)
+        self.assertIn("-threads", cmd_acc_c)
 
     def test_ffmpeg_command_silent_video_fallback(self) -> None:
         plan = EditPlan(

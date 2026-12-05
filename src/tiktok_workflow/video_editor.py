@@ -6,10 +6,23 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from tiktok_workflow.models import AccountProfile, EditPlan, TextMode, VideoSegment
 from tiktok_workflow.subtitles import generate_ass_subtitles, remap_cues_to_segments
 from tiktok_workflow.themes import ThemePreset, get_theme
+
+_RENDER_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _get_render_lock() -> asyncio.Lock:
+    """Return a per-event-loop lock so FFmpeg processes never run concurrently."""
+    loop = asyncio.get_running_loop()
+    lock = _RENDER_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RENDER_LOCKS[loop] = lock
+    return lock
 
 
 def escape_ffmpeg_filter_path(path: str | Path) -> str:
@@ -104,6 +117,12 @@ def build_ffmpeg_command(
     cmd = [
         "ffmpeg",
         "-y",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "2",
+        "-filter_complex_threads",
+        "2",
         "-i",
         str(source_path),
     ]
@@ -120,10 +139,14 @@ def build_ffmpeg_command(
             "[aout]" if has_audio else "1:a",
             "-c:v",
             "libx264",
+            "-threads",
+            "2",
             "-preset",
-            "medium",
+            "veryfast",
             "-crf",
-            "20",
+            "21",
+            "-x264-params",
+            "threads=2:lookahead_threads=1:rc-lookahead=15",
             "-c:a",
             "aac",
             "-b:a",
@@ -225,12 +248,13 @@ async def render_video(
         has_audio=has_audio,
     )
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
+    async with _get_render_lock():
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
     if proc.returncode != 0:
         err_text = stderr.decode("utf-8", errors="replace")[-1200:]
         raise RuntimeError(f"FFmpeg render failed (exit {proc.returncode}): {err_text}")
