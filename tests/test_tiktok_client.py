@@ -1,0 +1,244 @@
+"""Tests for TikTok OAuth v2 token rotation, chunked Inbox upload, and OAuth state helpers."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from tiktok_workflow.config import load_accounts_config
+from tiktok_workflow.models import OAuthTokenRecord, utc_now
+from tiktok_workflow.storage import WorkflowStorage
+from tiktok_workflow.tiktok_client import (
+    DEFAULT_CHUNK_SIZE_BYTES,
+    SINGLE_UPLOAD_LIMIT_BYTES,
+    HttpResponse,
+    TikTokClient,
+    compute_upload_chunks,
+)
+from tiktok_workflow.web import (
+    build_home_html,
+    build_privacy_html,
+    build_terms_html,
+    complete_tiktok_oauth_callback,
+    start_tiktok_oauth_flow,
+)
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class RecordingTransport:
+    def __init__(self, responders: list[HttpResponse]) -> None:
+        self.responders = list(responders)
+        self.calls: list[dict[str, Any]] = []
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        json_body: dict[str, Any] | None = None,
+        content: bytes | None = None,
+    ) -> HttpResponse:
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "data": data,
+                "json_body": json_body,
+                "content_len": len(content) if content is not None else None,
+            }
+        )
+        return self.responders.pop(0)
+
+
+class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_compute_upload_chunks(self) -> None:
+        # Under 64 MiB -> single chunk
+        c_size, count, ranges = compute_upload_chunks(5_000_000)
+        self.assertEqual(c_size, 5_000_000)
+        self.assertEqual(count, 1)
+        self.assertEqual(ranges, [(0, 4_999_999)])
+
+        # Exact 64 MiB -> single chunk
+        c_size, count, ranges = compute_upload_chunks(SINGLE_UPLOAD_LIMIT_BYTES)
+        self.assertEqual(count, 1)
+
+        # 65 MiB -> 6 chunks of 10 MiB with last chunk absorbing 15 MiB remainder
+        size_65 = 65 * 1024 * 1024
+        c_size, count, ranges = compute_upload_chunks(size_65)
+        self.assertEqual(c_size, DEFAULT_CHUNK_SIZE_BYTES)
+        self.assertEqual(count, 6)
+        self.assertEqual(ranges[0], (0, 10 * 1024 * 1024 - 1))
+        self.assertEqual(ranges[-1], (50 * 1024 * 1024, size_65 - 1))
+
+    async def test_oauth_exchange_rotation_and_inbox_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                accounts_cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                video_file = Path(tmp) / "edit.mp4"
+                video_bytes = b"0" * 4096
+                video_file.write_bytes(video_bytes)
+
+                transport = RecordingTransport(
+                    [
+                        # 1. OAuth exchange_code
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "open_id": "open_face_a",
+                                    "access_token": "act_initial",
+                                    "refresh_token": "rft_initial",
+                                    "expires_in": 10,  # near expiry to force refresh
+                                    "refresh_expires_in": 15552000,
+                                    "scope": "video.upload",
+                                }
+                            ).encode(),
+                        ),
+                        # 2. Proactive refresh_access_token
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "access_token": "act_rotated",
+                                    "refresh_token": "rft_rotated",
+                                    "expires_in": 7200,
+                                    "refresh_expires_in": 15552000,
+                                    "scope": "video.upload",
+                                }
+                            ).encode(),
+                        ),
+                        # 3. Inbox init
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "publish_id": "v_inbox_file~v2.999",
+                                        "upload_url": "https://open-upload.tiktokapis.com/video/?upload_id=1",
+                                    },
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        # 4. Chunk PUT
+                        HttpResponse(status_code=201, body=b""),
+                        # 5. Status fetch -> PROCESSING_UPLOAD then SEND_TO_USER_INBOX
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "PROCESSING_UPLOAD"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "SEND_TO_USER_INBOX"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                    ]
+                )
+
+                client = TikTokClient(
+                    client_key="my_client_key",
+                    client_secret="my_client_secret",
+                    redirect_uri="https://example.com/auth/tiktok/callback",
+                    storage=storage,
+                    transport=transport,
+                    poll_interval_sec=0.01,
+                    poll_timeout_sec=5.0,
+                )
+
+                # Start OAuth flow and complete callback
+                auth_url = start_tiktok_oauth_flow(
+                    account_id="face_a",
+                    accounts_config=accounts_cfg,
+                    storage=storage,
+                    tiktok_client=client,
+                )
+                self.assertIn("client_key=my_client_key", auth_url)
+                self.assertIn("scope=video.upload", auth_url)
+                state_param = auth_url.split("state=")[1].split("&")[0]
+
+                cb_res = await complete_tiktok_oauth_callback(
+                    code="auth_code_123",
+                    state=state_param,
+                    storage=storage,
+                    tiktok_client=client,
+                )
+                self.assertEqual(cb_res["account_id"], "face_a")
+
+                # Force expires_at into imminent window to guarantee refresh rotation path
+                rec = storage.get_oauth_token("face_a")
+                rec.expires_at = (utc_now() + timedelta(seconds=30)).isoformat()
+                storage.save_oauth_token(rec)
+
+                publish_id = await client.upload_video_to_inbox("face_a", video_file)
+                self.assertEqual(publish_id, "v_inbox_file~v2.999")
+
+                # Verify rotated refresh_token overwritten in SQLite
+                rotated = storage.get_oauth_token("face_a")
+                self.assertEqual(rotated.access_token, "act_rotated")
+                self.assertEqual(rotated.refresh_token, "rft_rotated")
+
+                # Verify Inbox init payload contains source_info ONLY (no caption/title)
+                init_call = transport.calls[2]
+                self.assertIn("/v2/post/publish/inbox/video/init/", init_call["url"])
+                self.assertEqual(
+                    init_call["json_body"],
+                    {
+                        "source_info": {
+                            "source": "FILE_UPLOAD",
+                            "video_size": 4096,
+                            "chunk_size": 4096,
+                            "total_chunk_count": 1,
+                        }
+                    },
+                )
+
+                # Verify PUT header Content-Range
+                put_call = transport.calls[3]
+                self.assertEqual(put_call["method"], "PUT")
+                self.assertEqual(put_call["headers"]["Content-Range"], "bytes 0-4095/4096")
+                self.assertEqual(put_call["headers"]["Content-Type"], "video/mp4")
+
+                # Verify OAuth requests used client_key (never client_id)
+                self.assertEqual(transport.calls[0]["data"]["client_key"], "my_client_key")
+                self.assertNotIn("client_id", transport.calls[0]["data"])
+            finally:
+                storage.close()
+
+    def test_web_legal_and_home_pages(self) -> None:
+        home = build_home_html()
+        privacy = build_privacy_html()
+        terms = build_terms_html()
+
+        self.assertIn("TikTok Multi-Agent Drafts Workflow", home)
+        self.assertIn("/privacy", home)
+        self.assertIn("/terms", home)
+
+        self.assertIn("Privacy Policy", privacy)
+        self.assertIn("video.upload", privacy)
+        self.assertIn("TikTok Inbox", privacy)
+
+        self.assertIn("Terms of Service", terms)
+        self.assertIn("TikTok", terms)
+
+
+if __name__ == "__main__":
+    unittest.main()

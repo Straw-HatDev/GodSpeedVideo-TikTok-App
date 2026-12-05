@@ -1,0 +1,205 @@
+"""Tests for accounts config loading and SQLite WorkflowStorage."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+from tiktok_workflow.config import load_accounts_config
+from tiktok_workflow.models import (
+    JobStatus,
+    OAuthTokenRecord,
+    SessionStep,
+    TelegramSession,
+    TextMode,
+    VideoJob,
+    utc_now,
+)
+from tiktok_workflow.storage import WorkflowStorage
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class ConfigAndStorageTests(unittest.TestCase):
+    def test_load_default_accounts_config(self) -> None:
+        cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+        self.assertEqual(cfg.min_stagger_hours, 3)
+        self.assertEqual(set(cfg.accounts.keys()), {"face_a", "face_b", "account_c"})
+        self.assertEqual(cfg.get("face_a").text_mode, TextMode.CAPTION_ONLY)
+        self.assertEqual(cfg.get("face_b").text_mode, TextMode.CAPTION_ONLY)
+        self.assertEqual(cfg.get("account_c").text_mode, TextMode.OVERLAYS_AND_SUBTITLES)
+
+        # Ensure Face A and Face B visual theme pools do not overlap
+        pool_a = set(cfg.get("face_a").visual_theme_pool)
+        pool_b = set(cfg.get("face_b").visual_theme_pool)
+        self.assertEqual(pool_a & pool_b, set())
+
+    def test_invalid_default_theme_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "accounts.json"
+            bad_data = {
+                "accounts": {
+                    "face_a": {
+                        "account_id": "face_a",
+                        "display_name": "Face A",
+                        "text_mode": "caption_only",
+                        "persona": "p",
+                        "tone": "t",
+                        "visual_theme_pool": ["warm_cinematic"],
+                        "default_theme_id": "non_existent",
+                        "hashtag_pool": ["#one"],
+                    }
+                }
+            }
+            bad_path.write_text(json.dumps(bad_data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_accounts_config(bad_path)
+
+    def test_storage_token_rotation_and_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                now = utc_now()
+                token1 = OAuthTokenRecord(
+                    account_id="face_a",
+                    open_id="open_1",
+                    access_token="act_1",
+                    refresh_token="rft_1",
+                    expires_at=(now + timedelta(hours=2)).isoformat(),
+                    refresh_expires_at=(now + timedelta(days=30)).isoformat(),
+                    scope="video.upload",
+                )
+                storage.save_oauth_token(token1)
+                self.assertEqual(storage.get_oauth_token("face_a").refresh_token, "rft_1")
+
+                # Rotate refresh token
+                token2 = OAuthTokenRecord(
+                    account_id="face_a",
+                    open_id="open_1",
+                    access_token="act_2",
+                    refresh_token="rft_2",
+                    expires_at=(now + timedelta(hours=2)).isoformat(),
+                    refresh_expires_at=(now + timedelta(days=30)).isoformat(),
+                    scope="video.upload",
+                )
+                storage.save_oauth_token(token2)
+                loaded = storage.get_oauth_token("face_a")
+                self.assertEqual(loaded.access_token, "act_2")
+                self.assertEqual(loaded.refresh_token, "rft_2")
+                self.assertEqual(storage.list_connected_accounts(), ["face_a"])
+
+                # OAuth state CSRF single-use
+                storage.save_oauth_state(
+                    "state_abc",
+                    "face_b",
+                    (now + timedelta(minutes=10)).isoformat(),
+                )
+                self.assertEqual(storage.consume_oauth_state("state_abc"), "face_b")
+                self.assertIsNone(storage.consume_oauth_state("state_abc"))
+
+                # Jobs due query
+                due_job = VideoJob(
+                    job_id="job_due",
+                    batch_id="batch_1",
+                    chat_id=100,
+                    user_id=200,
+                    account_id="face_a",
+                    source_video_path="/tmp/in.mp4",
+                    rendered_video_path="/tmp/out.mp4",
+                    theme_id="warm_cinematic",
+                    edit_plan_json="{}",
+                    caption="Hello",
+                    hashtags=["#storytime"],
+                    status=JobStatus.APPROVED,
+                    scheduled_at=(now - timedelta(minutes=1)).isoformat(),
+                )
+                future_job = VideoJob(
+                    job_id="job_future",
+                    batch_id="batch_1",
+                    chat_id=100,
+                    user_id=200,
+                    account_id="face_b",
+                    source_video_path="/tmp/in.mp4",
+                    rendered_video_path="/tmp/out2.mp4",
+                    theme_id="cool_editorial",
+                    edit_plan_json="{}",
+                    caption="World",
+                    hashtags=["#hottake"],
+                    status=JobStatus.APPROVED,
+                    scheduled_at=(now + timedelta(hours=3)).isoformat(),
+                )
+                storage.save_job(due_job)
+                storage.save_job(future_job)
+                due = storage.get_due_jobs(now_iso=now.isoformat())
+                self.assertEqual([j.job_id for j in due], ["job_due"])
+
+                # Session persistence
+                sess = TelegramSession(
+                    session_id="sess1",
+                    chat_id=100,
+                    user_id=200,
+                    source_video_path="/tmp/in.mp4",
+                    state=SessionStep.SELECT_ACCOUNT,
+                )
+                storage.save_session(sess)
+                self.assertEqual(storage.get_latest_session_for_chat(100).session_id, "sess1")
+            finally:
+                storage.close()
+
+    def test_reclaim_stale_uploading_and_source_active_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                now = utc_now()
+                shared_src = "/tmp/shared_clip.mp4"
+                uploading_job = VideoJob(
+                    job_id="job_up",
+                    batch_id="batch_r",
+                    chat_id=1,
+                    user_id=2,
+                    account_id="face_a",
+                    source_video_path=shared_src,
+                    rendered_video_path="/tmp/r1.mp4",
+                    theme_id="warm_cinematic",
+                    edit_plan_json="{}",
+                    caption="Cap 1",
+                    hashtags=["#one"],
+                    status=JobStatus.UPLOADING,
+                    scheduled_at=now.isoformat(),
+                )
+                sent_job = VideoJob(
+                    job_id="job_sent",
+                    batch_id="batch_r",
+                    chat_id=1,
+                    user_id=2,
+                    account_id="face_b",
+                    source_video_path=shared_src,
+                    rendered_video_path="/tmp/r2.mp4",
+                    theme_id="cool_editorial",
+                    edit_plan_json="{}",
+                    caption="Cap 2",
+                    hashtags=["#two"],
+                    status=JobStatus.SENT_TO_INBOX,
+                    scheduled_at=now.isoformat(),
+                )
+                storage.save_job(uploading_job)
+                storage.save_job(sent_job)
+
+                self.assertTrue(storage.has_active_jobs_for_source(shared_src))
+                reclaimed = storage.reclaim_stale_uploading_jobs()
+                self.assertEqual(reclaimed, 1)
+                self.assertEqual(storage.get_job("job_up").status, JobStatus.APPROVED)
+                self.assertEqual(storage.get_job("job_sent").status, JobStatus.SENT_TO_INBOX)
+
+                storage.update_job_status("job_up", JobStatus.SENT_TO_INBOX)
+                self.assertFalse(storage.has_active_jobs_for_source(shared_src))
+            finally:
+                storage.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

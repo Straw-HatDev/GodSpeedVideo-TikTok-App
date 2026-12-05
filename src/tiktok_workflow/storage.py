@@ -1,0 +1,481 @@
+"""SQLite persistence layer for OAuth tokens, video jobs, and Telegram sessions."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+
+from tiktok_workflow.models import (
+    JobStatus,
+    OAuthTokenRecord,
+    SessionStep,
+    TelegramSession,
+    VideoJob,
+    utc_now_iso,
+)
+
+
+class WorkflowStorage:
+    """Thread-safe SQLite store with WAL mode and atomic token rotation."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._create_tables()
+
+    def _create_tables(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS oauth_tokens (
+                    account_id TEXT PRIMARY KEY,
+                    open_id TEXT NOT NULL,
+                    access_token TEXT NOT NULL,
+                    refresh_token TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    refresh_expires_at TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS oauth_states (
+                    state TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS video_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    account_id TEXT NOT NULL,
+                    source_video_path TEXT NOT NULL,
+                    rendered_video_path TEXT NOT NULL,
+                    theme_id TEXT NOT NULL,
+                    edit_plan_json TEXT NOT NULL,
+                    caption TEXT NOT NULL,
+                    hashtags_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    scheduled_at TEXT NOT NULL,
+                    publish_id TEXT,
+                    error_message TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_video_jobs_status_sched
+                ON video_jobs (status, scheduled_at);
+
+                CREATE INDEX IF NOT EXISTS idx_video_jobs_batch
+                ON video_jobs (batch_id);
+
+                CREATE TABLE IF NOT EXISTS telegram_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    source_video_path TEXT NOT NULL,
+                    video_duration_sec REAL NOT NULL,
+                    target_selection TEXT NOT NULL,
+                    selected_theme_override TEXT,
+                    scheduled_at_iso TEXT,
+                    state TEXT NOT NULL,
+                    active_job_ids_json TEXT NOT NULL,
+                    editing_job_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_telegram_sessions_chat
+                ON telegram_sessions (chat_id, updated_at);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ------------------------------------------------------------------
+    # OAuth states & TikTok tokens
+    # ------------------------------------------------------------------
+
+    def save_oauth_state(self, state: str, account_id: str, expires_at: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO oauth_states (state, account_id, expires_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(state) DO UPDATE SET
+                    account_id=excluded.account_id,
+                    expires_at=excluded.expires_at
+                """,
+                (state, account_id, expires_at),
+            )
+
+    def consume_oauth_state(self, state: str, now_iso: str | None = None) -> str | None:
+        """Pop and validate an OAuth CSRF state, returning the bound account_id if valid."""
+        now_val = now_iso or utc_now_iso()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT account_id, expires_at FROM oauth_states WHERE state = ?",
+                (state,),
+            ).fetchone()
+            self._conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+            if row is None or str(row["expires_at"]) < now_val:
+                return None
+            return str(row["account_id"])
+
+    def save_oauth_token(self, token: OAuthTokenRecord) -> None:
+        """Insert or atomically replace an account's TikTok OAuth tokens (handles rotation)."""
+        now_val = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO oauth_tokens (
+                    account_id, open_id, access_token, refresh_token,
+                    expires_at, refresh_expires_at, scope, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    open_id=excluded.open_id,
+                    access_token=excluded.access_token,
+                    refresh_token=excluded.refresh_token,
+                    expires_at=excluded.expires_at,
+                    refresh_expires_at=excluded.refresh_expires_at,
+                    scope=excluded.scope,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    token.account_id,
+                    token.open_id,
+                    token.access_token,
+                    token.refresh_token,
+                    token.expires_at,
+                    token.refresh_expires_at,
+                    token.scope,
+                    now_val,
+                ),
+            )
+
+    def get_oauth_token(self, account_id: str) -> OAuthTokenRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM oauth_tokens WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return OAuthTokenRecord(
+            account_id=str(row["account_id"]),
+            open_id=str(row["open_id"]),
+            access_token=str(row["access_token"]),
+            refresh_token=str(row["refresh_token"]),
+            expires_at=str(row["expires_at"]),
+            refresh_expires_at=str(row["refresh_expires_at"]),
+            scope=str(row["scope"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def list_connected_accounts(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account_id FROM oauth_tokens ORDER BY account_id"
+            ).fetchall()
+        return [str(r["account_id"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Video jobs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> VideoJob:
+        return VideoJob(
+            job_id=str(row["job_id"]),
+            batch_id=str(row["batch_id"]),
+            chat_id=int(row["chat_id"]),
+            user_id=int(row["user_id"]),
+            account_id=str(row["account_id"]),
+            source_video_path=str(row["source_video_path"]),
+            rendered_video_path=str(row["rendered_video_path"]),
+            theme_id=str(row["theme_id"]),
+            edit_plan_json=str(row["edit_plan_json"]),
+            caption=str(row["caption"]),
+            hashtags=[str(t) for t in json.loads(row["hashtags_json"])],
+            status=JobStatus(str(row["status"])),
+            scheduled_at=str(row["scheduled_at"]),
+            publish_id=row["publish_id"],
+            error_message=row["error_message"],
+            retry_count=int(row["retry_count"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_job(self, job: VideoJob) -> VideoJob:
+        job.updated_at = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO video_jobs (
+                    job_id, batch_id, chat_id, user_id, account_id,
+                    source_video_path, rendered_video_path, theme_id,
+                    edit_plan_json, caption, hashtags_json, status,
+                    scheduled_at, publish_id, error_message, retry_count,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    rendered_video_path=excluded.rendered_video_path,
+                    theme_id=excluded.theme_id,
+                    edit_plan_json=excluded.edit_plan_json,
+                    caption=excluded.caption,
+                    hashtags_json=excluded.hashtags_json,
+                    status=excluded.status,
+                    scheduled_at=excluded.scheduled_at,
+                    publish_id=excluded.publish_id,
+                    error_message=excluded.error_message,
+                    retry_count=excluded.retry_count,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    job.job_id,
+                    job.batch_id,
+                    job.chat_id,
+                    job.user_id,
+                    job.account_id,
+                    job.source_video_path,
+                    job.rendered_video_path,
+                    job.theme_id,
+                    job.edit_plan_json,
+                    job.caption,
+                    json.dumps(job.hashtags),
+                    job.status.value,
+                    job.scheduled_at,
+                    job.publish_id,
+                    job.error_message,
+                    job.retry_count,
+                    job.created_at,
+                    job.updated_at,
+                ),
+            )
+        return job
+
+    def get_job(self, job_id: str) -> VideoJob | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM video_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_job(row) if row is not None else None
+
+    def list_jobs_by_batch(self, batch_id: str) -> list[VideoJob]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM video_jobs WHERE batch_id = ? ORDER BY created_at ASC",
+                (batch_id,),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def list_jobs(
+        self,
+        *,
+        chat_id: int | None = None,
+        status: JobStatus | None = None,
+        limit: int = 50,
+    ) -> list[VideoJob]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if chat_id is not None:
+            clauses.append("chat_id = ?")
+            params.append(chat_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM video_jobs {where} ORDER BY scheduled_at ASC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def get_due_jobs(self, now_iso: str | None = None) -> list[VideoJob]:
+        """Return approved jobs whose scheduled_at <= now_iso (ISO-8601 UTC)."""
+        cutoff = now_iso or utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM video_jobs
+                WHERE status = ? AND scheduled_at <= ?
+                ORDER BY scheduled_at ASC
+                """,
+                (JobStatus.APPROVED.value, cutoff),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def update_job_status(
+        self,
+        job_id: str,
+        status: JobStatus,
+        *,
+        publish_id: str | None = None,
+        error_message: str | None = None,
+        increment_retry: bool = False,
+    ) -> VideoJob | None:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM video_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            retry_count = int(row["retry_count"]) + (1 if increment_retry else 0)
+            now_val = utc_now_iso()
+            self._conn.execute(
+                """
+                UPDATE video_jobs
+                SET status = ?,
+                    publish_id = COALESCE(?, publish_id),
+                    error_message = ?,
+                    retry_count = ?,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (status.value, publish_id, error_message, retry_count, now_val, job_id),
+            )
+        return self.get_job(job_id)
+
+    def reclaim_stale_uploading_jobs(self) -> int:
+        """Reset any jobs interrupted mid-upload back to APPROVED so the scheduler retries them."""
+        now_val = utc_now_iso()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE video_jobs
+                SET status = ?,
+                    error_message = ?,
+                    updated_at = ?
+                WHERE status = ?
+                """,
+                (
+                    JobStatus.APPROVED.value,
+                    "Recovered after restart during upload",
+                    now_val,
+                    JobStatus.UPLOADING.value,
+                ),
+            )
+            return int(cursor.rowcount)
+
+    def has_active_jobs_for_source(self, source_video_path: str) -> bool:
+        """Return True if any non-terminal job still needs source_video_path."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM video_jobs
+                WHERE source_video_path = ? AND status IN (?, ?, ?)
+                LIMIT 1
+                """,
+                (
+                    source_video_path,
+                    JobStatus.AWAITING_REVIEW.value,
+                    JobStatus.APPROVED.value,
+                    JobStatus.UPLOADING.value,
+                ),
+            ).fetchone()
+        return row is not None
+
+    # ------------------------------------------------------------------
+    # Telegram sessions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> TelegramSession:
+        return TelegramSession(
+            session_id=str(row["session_id"]),
+            chat_id=int(row["chat_id"]),
+            user_id=int(row["user_id"]),
+            source_video_path=str(row["source_video_path"]),
+            video_duration_sec=float(row["video_duration_sec"]),
+            target_selection=str(row["target_selection"]),
+            selected_theme_override=row["selected_theme_override"],
+            scheduled_at_iso=row["scheduled_at_iso"],
+            state=SessionStep(str(row["state"])),
+            active_job_ids=[str(j) for j in json.loads(row["active_job_ids_json"])],
+            editing_job_id=row["editing_job_id"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_session(self, session: TelegramSession) -> TelegramSession:
+        session.updated_at = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO telegram_sessions (
+                    session_id, chat_id, user_id, source_video_path,
+                    video_duration_sec, target_selection, selected_theme_override,
+                    scheduled_at_iso, state, active_job_ids_json, editing_job_id,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    target_selection=excluded.target_selection,
+                    selected_theme_override=excluded.selected_theme_override,
+                    scheduled_at_iso=excluded.scheduled_at_iso,
+                    state=excluded.state,
+                    active_job_ids_json=excluded.active_job_ids_json,
+                    editing_job_id=excluded.editing_job_id,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    session.session_id,
+                    session.chat_id,
+                    session.user_id,
+                    session.source_video_path,
+                    session.video_duration_sec,
+                    session.target_selection,
+                    session.selected_theme_override,
+                    session.scheduled_at_iso,
+                    session.state.value,
+                    json.dumps(session.active_job_ids),
+                    session.editing_job_id,
+                    session.created_at,
+                    session.updated_at,
+                ),
+            )
+        return session
+
+    def get_session(self, session_id: str) -> TelegramSession | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM telegram_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._row_to_session(row) if row is not None else None
+
+    def get_latest_session_for_chat(self, chat_id: int) -> TelegramSession | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM telegram_sessions
+                WHERE chat_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+        return self._row_to_session(row) if row is not None else None
+
+    def delete_session(self, session_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM telegram_sessions WHERE session_id = ?",
+                (session_id,),
+            )

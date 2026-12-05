@@ -1,0 +1,313 @@
+"""Telegram Bot adapter wiring python-telegram-bot to MenuEngine and AgentOrchestrator."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any
+
+from tiktok_workflow.config import AppSettings
+from tiktok_workflow.models import JobStatus, SessionStep
+from tiktok_workflow.storage import WorkflowStorage
+from tiktok_workflow.telegram_menus import MenuEngine, MenuResponse
+from tiktok_workflow.video_editor import probe_video_duration
+
+logger = logging.getLogger(__name__)
+
+
+def _to_inline_markup(response: MenuResponse) -> Any:
+    if not response.buttons:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    keyboard = [
+        [InlineKeyboardButton(btn.text, callback_data=btn.callback_data) for btn in row]
+        for row in response.buttons
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+class TelegramWorkflowBot:
+    """Interactive Telegram bot receiving phone clips and guiding account/theme/schedule selection."""
+
+    def __init__(
+        self,
+        *,
+        settings: AppSettings,
+        storage: WorkflowStorage,
+        menu_engine: MenuEngine,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage
+        self.menu_engine = menu_engine
+        self.application: Any = None
+
+    def is_authorized(self, user_id: int | None) -> bool:
+        if user_id is None:
+            return False
+        if not self.settings.telegram_allowed_user_ids:
+            return False
+        return int(user_id) in self.settings.telegram_allowed_user_ids
+
+    def build_application(self) -> Any:
+        from telegram.ext import (
+            Application,
+            CallbackQueryHandler,
+            CommandHandler,
+            MessageHandler,
+            filters,
+        )
+
+        builder = Application.builder().token(self.settings.telegram_bot_token)
+        if self.settings.telegram_api_base_url:
+            builder = builder.base_url(self.settings.telegram_api_base_url)
+        if self.settings.telegram_file_base_url:
+            builder = builder.base_file_url(self.settings.telegram_file_base_url)
+
+        app = builder.build()
+        app.add_handler(CommandHandler("start", self._cmd_start))
+        app.add_handler(CommandHandler("accounts", self._cmd_accounts))
+        app.add_handler(CommandHandler("status", self._cmd_status))
+        app.add_handler(CommandHandler("cancel", self._cmd_cancel))
+        app.add_handler(
+            MessageHandler(filters.VIDEO | filters.Document.VIDEO, self._handle_video_message)
+        )
+        app.add_handler(CallbackQueryHandler(self._handle_callback))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_text))
+        self.application = app
+        return app
+
+    async def start_polling(self) -> None:
+        if self.application is None:
+            self.build_application()
+        await self.application.initialize()
+        await self.application.start()
+        await self.application.updater.start_polling(drop_pending_updates=True)
+
+    async def stop(self) -> None:
+        if self.application is None:
+            return
+        try:
+            await self.application.updater.stop()
+        except Exception:
+            pass
+        try:
+            await self.application.stop()
+            await self.application.shutdown()
+        except Exception:
+            pass
+
+    async def send_notification(self, chat_id: int, message: str) -> None:
+        if self.application is None:
+            return
+        await self.application.bot.send_message(
+            chat_id=chat_id,
+            text=message,
+            parse_mode="HTML",
+        )
+
+    async def _guard(self, update: Any) -> bool:
+        user = getattr(update, "effective_user", None)
+        uid = getattr(user, "id", None)
+        if self.is_authorized(uid):
+            return True
+        msg = getattr(update, "effective_message", None)
+        if msg is not None:
+            await msg.reply_text(
+                "Unauthorized. Add your numeric Telegram user ID to TELEGRAM_ALLOWED_USER_IDS."
+            )
+        return False
+
+    async def _cmd_start(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        await update.effective_message.reply_text(
+            "Send any video from your phone here to start!\n\n"
+            "You can route it to:\n"
+            "• Both Face Accounts (Account 1 & Account 2 — uniquely edited & staggered)\n"
+            "• Account 1 (Face A — caption/hashtags only)\n"
+            "• Account 2 (Face B — caption/hashtags only)\n"
+            "• Account 3 (with on-screen hook overlays + subtitles)\n\n"
+            "Commands: /accounts | /status | /cancel"
+        )
+
+    async def _cmd_accounts(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        if self.settings.accounts_config is None:
+            await update.effective_message.reply_text("No accounts config loaded.")
+            return
+
+        connected = set(self.storage.list_connected_accounts())
+        lines = ["Managed TikTok Accounts:\n"]
+        for acc_id, prof in self.settings.accounts_config.accounts.items():
+            status = "Connected" if acc_id in connected else "Not connected"
+            auth_link = f"{self.settings.public_base_url}/auth/tiktok/start/{acc_id}"
+            lines.append(
+                f"• {prof.display_name} ({acc_id})\n"
+                f"  Text mode: {prof.text_mode.value}\n"
+                f"  Status: {status}\n"
+                f"  Connect OAuth: {auth_link}"
+            )
+        await update.effective_message.reply_text("\n\n".join(lines))
+
+    async def _cmd_status(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        chat_id = update.effective_chat.id
+        jobs = self.storage.list_jobs(chat_id=chat_id, limit=15)
+        if not jobs:
+            await update.effective_message.reply_text("No scheduled or recent video jobs yet.")
+            return
+        lines = ["Recent Video Jobs:\n"]
+        for job in jobs:
+            lines.append(
+                f"• [{job.status.value}] {job.account_id} ({job.theme_id}) — {job.scheduled_at}"
+            )
+        await update.effective_message.reply_text("\n".join(lines))
+
+    async def _cmd_cancel(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        session = self.storage.get_latest_session_for_chat(update.effective_chat.id)
+        if session is None:
+            await update.effective_message.reply_text("No active menu session to cancel.")
+            return
+        for jid in session.active_job_ids:
+            job = self.storage.update_job_status(jid, JobStatus.CANCELLED)
+            if job is not None and job.rendered_video_path:
+                rendered = Path(job.rendered_video_path)
+                for p in (rendered, rendered.with_suffix(".ass")):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if session.source_video_path and not self.storage.has_active_jobs_for_source(
+            session.source_video_path
+        ):
+            try:
+                Path(session.source_video_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        session.state = SessionStep.COMPLETED
+        self.storage.save_session(session)
+        await update.effective_message.reply_text("Active session and pending jobs cancelled.")
+
+    async def _handle_video_message(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        message = update.effective_message
+        media = message.video or message.document
+        if media is None:
+            return
+
+        from telegram.error import BadRequest
+
+        self.settings.ensure_directories()
+        raw_path = self.settings.raw_uploads_dir / f"{uuid.uuid4().hex[:12]}.mp4"
+
+        try:
+            tg_file = await context.bot.get_file(media.file_id)
+            await tg_file.download_to_drive(custom_path=str(raw_path))
+        except BadRequest as exc:
+            if "too big" in str(exc).lower():
+                await message.reply_text(
+                    "That video exceeds Telegram's 20 MB cloud Bot API download limit.\n"
+                    "To handle full-size >20 MB phone clips, run the included `telegram-bot-api` "
+                    "container (`docker compose --profile large-files up -d`) and set "
+                    "`TELEGRAM_API_BASE_URL` in `.env`."
+                )
+                return
+            raise
+
+        duration = getattr(media, "duration", None)
+        duration_sec = float(duration) if duration else probe_video_duration(raw_path, default_sec=30.0)
+
+        _, response = self.menu_engine.start_video_session(
+            chat_id=update.effective_chat.id,
+            user_id=update.effective_user.id,
+            source_video_path=raw_path,
+            video_duration_sec=duration_sec,
+        )
+        await message.reply_text(response.text, reply_markup=_to_inline_markup(response))
+
+    async def _handle_callback(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        query = update.callback_query
+        await query.answer()
+
+        data = query.data or ""
+        if data.startswith("sched:") and not data.endswith(":custom"):
+            await query.edit_message_text(
+                "AI agents are analyzing your video, selecting looks, and rendering edits..."
+            )
+        elif data.startswith("setthm:"):
+            await query.edit_message_text("Re-rendering video with your selected theme...")
+
+        try:
+            response = await self.menu_engine.handle_callback(data, render=True)
+            await self._deliver_menu_response(
+                update.effective_chat.id, query.message, response, context
+            )
+        except Exception as exc:
+            logger.exception("Callback handling failed for %s", data)
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=(
+                    f"Something went wrong while processing your video: {exc}\n\n"
+                    "Try sending the video again or run /cancel."
+                ),
+            )
+
+    async def _handle_text(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        try:
+            response = await self.menu_engine.handle_text_input(
+                chat_id=update.effective_chat.id,
+                text=update.effective_message.text or "",
+                render=True,
+            )
+            if response is None:
+                return
+            await self._deliver_menu_response(
+                update.effective_chat.id,
+                update.effective_message,
+                response,
+                context,
+            )
+        except Exception as exc:
+            logger.exception("Text input handling failed for chat %s", update.effective_chat.id)
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=(
+                    f"Something went wrong while handling your reply: {exc}\n\n"
+                    "Try sending the video again or run /cancel."
+                ),
+            )
+
+    async def _deliver_menu_response(
+        self,
+        chat_id: int,
+        origin_message: Any,
+        response: MenuResponse,
+        context: Any,
+    ) -> None:
+        if response.should_send_previews and response.jobs:
+            for job in response.jobs:
+                rendered = Path(job.rendered_video_path)
+                if rendered.exists():
+                    with rendered.open("rb") as fh:
+                        await context.bot.send_video(
+                            chat_id=chat_id,
+                            video=fh,
+                            caption=f"Preview: {job.account_id} ({job.theme_id})",
+                            supports_streaming=True,
+                        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=response.text,
+            reply_markup=_to_inline_markup(response),
+        )

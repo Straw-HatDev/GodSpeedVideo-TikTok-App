@@ -1,0 +1,237 @@
+"""FFmpeg command builder and renderer for AI-directed TikTok vertical edits."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+
+from tiktok_workflow.models import AccountProfile, EditPlan, TextMode, VideoSegment
+from tiktok_workflow.subtitles import generate_ass_subtitles, remap_cues_to_segments
+from tiktok_workflow.themes import ThemePreset, get_theme
+
+
+def escape_ffmpeg_filter_path(path: str | Path) -> str:
+    """Escape a local file path for use inside an FFmpeg filtergraph argument."""
+    posix = Path(path).as_posix()
+    return posix.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+
+
+def _segment_video_filter(seg: VideoSegment, index: int) -> str:
+    """Trim, apply dynamic crop/zoom, normalize to 1080x1920 30fps, and reset PTS."""
+    zoom = max(1.0, min(1.5, float(seg.zoom_factor)))
+    crop_offset = max(-0.25, min(0.25, float(seg.crop_x_offset)))
+    zoom_w = int(round(1080 * zoom))
+    zoom_h = int(round(1920 * zoom))
+    # Horizontal offset shifts the crop window inside the zoomed frame.
+    max_shift_x = max(0, (zoom_w - 1080) // 2)
+    crop_x = int(round((zoom_w - 1080) / 2 + crop_offset * max_shift_x))
+    crop_x = max(0, min(zoom_w - 1080, crop_x))
+    crop_y = max(0, (zoom_h - 1920) // 2)
+
+    stages = [
+        f"trim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}",
+        "setpts=PTS-STARTPTS",
+        "fps=30",
+        f"scale={zoom_w}:{zoom_h}:force_original_aspect_ratio=increase",
+        f"crop=1080:1920:{crop_x}:{crop_y}",
+        "setsar=1",
+    ]
+    return f"[0:v]{','.join(stages)}[v{index}]"
+
+
+def _segment_audio_filter(seg: VideoSegment, index: int) -> str:
+    stages = [
+        f"atrim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f}",
+        "asetpts=PTS-STARTPTS",
+        "aformat=sample_rates=44100:channel_layouts=stereo",
+    ]
+    return f"[0:a]{','.join(stages)}[a{index}]"
+
+
+def build_ffmpeg_command(
+    source_path: str | Path,
+    output_path: str | Path,
+    edit_plan: EditPlan,
+    theme: ThemePreset | None = None,
+    *,
+    ass_path: str | Path | None = None,
+    account_profile: AccountProfile | None = None,
+    has_audio: bool = True,
+) -> list[str]:
+    """Compile an EditPlan + ThemePreset into a deterministic FFmpeg render command."""
+    preset = theme or get_theme(edit_plan.theme_id)
+    segments = edit_plan.segments or [VideoSegment(start_sec=0.0, end_sec=30.0)]
+
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+
+    for idx, seg in enumerate(segments):
+        filter_parts.append(_segment_video_filter(seg, idx))
+        if has_audio:
+            filter_parts.append(_segment_audio_filter(seg, idx))
+            concat_inputs.append(f"[v{idx}][a{idx}]")
+        else:
+            concat_inputs.append(f"[v{idx}]")
+
+    n_segs = len(segments)
+    if has_audio:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[v_cat][a_cat]")
+    else:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[v_cat]")
+
+    # Apply theme look + optional burned-in ASS overlays/subtitles.
+    video_post = list(preset.to_ffmpeg_filters())
+    allow_burned_text = (
+        account_profile is None
+        or account_profile.text_mode == TextMode.OVERLAYS_AND_SUBTITLES
+    )
+    if allow_burned_text and ass_path is not None:
+        escaped_ass = escape_ffmpeg_filter_path(ass_path)
+        video_post.append(f"ass='{escaped_ass}'")
+    video_post.append("format=yuv420p")
+
+    filter_parts.append(f"[v_cat]{','.join(video_post)}[vout]")
+
+    if has_audio:
+        # Preserve original voice audio (user picks trending music manually in TikTok Drafts),
+        # loudness-normalized to -14 LUFS for consistent playback.
+        filter_parts.append("[a_cat]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+
+    filter_complex = ";".join(filter_parts)
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source_path),
+    ]
+    if not has_audio:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]" if has_audio else "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ]
+    )
+    if not has_audio:
+        cmd.append("-shortest")
+    cmd.extend(["-movflags", "+faststart", str(output_path)])
+    return cmd
+
+
+def probe_has_audio(source_path: str | Path) -> bool:
+    """Return True if the source video contains at least one audio stream (defaults True on probe error)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "json",
+        str(source_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+        payload = json.loads(proc.stdout)
+        return bool(payload.get("streams"))
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return True
+
+
+def probe_video_duration(source_path: str | Path, default_sec: float = 30.0) -> float:
+    """Return video duration in seconds via ffprobe, or default_sec if unavailable."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        str(source_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+        payload = json.loads(proc.stdout)
+        return float(payload["format"]["duration"])
+    except (FileNotFoundError, subprocess.SubprocessError, KeyError, ValueError, json.JSONDecodeError):
+        return default_sec
+
+
+def prepare_ass_file(
+    edit_plan: EditPlan,
+    theme: ThemePreset,
+    ass_path: str | Path,
+    account_profile: AccountProfile,
+) -> Path | None:
+    """Write .ass overlays/subtitles only for accounts with text_mode=overlays_and_subtitles."""
+    if account_profile.text_mode != TextMode.OVERLAYS_AND_SUBTITLES:
+        return None
+    if not edit_plan.overlays and not edit_plan.subtitles:
+        return None
+
+    mapped_overlays, mapped_subtitles = remap_cues_to_segments(
+        edit_plan.overlays,
+        edit_plan.subtitles,
+        edit_plan.segments,
+    )
+    ass_text = generate_ass_subtitles(mapped_overlays, mapped_subtitles, theme=theme)
+    target = Path(ass_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(ass_text, encoding="utf-8")
+    return target
+
+
+async def render_video(
+    source_path: str | Path,
+    output_path: str | Path,
+    edit_plan: EditPlan,
+    account_profile: AccountProfile,
+) -> Path:
+    """Render an EditPlan into a TikTok-ready MP4 file using FFmpeg."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    theme = get_theme(edit_plan.theme_id)
+    ass_target = out.with_suffix(".ass")
+    prepared_ass = prepare_ass_file(edit_plan, theme, ass_target, account_profile)
+    has_audio = probe_has_audio(source_path)
+
+    cmd = build_ffmpeg_command(
+        source_path=source_path,
+        output_path=out,
+        edit_plan=edit_plan,
+        theme=theme,
+        ass_path=prepared_ass,
+        account_profile=account_profile,
+        has_audio=has_audio,
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        err_text = stderr.decode("utf-8", errors="replace")[-1200:]
+        raise RuntimeError(f"FFmpeg render failed (exit {proc.returncode}): {err_text}")
+    return out

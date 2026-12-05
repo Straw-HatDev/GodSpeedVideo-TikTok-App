@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: tiktok-video-workflow
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: workflow-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: PORT
+        value: "8080"
+      - key: AI_PROVIDER
+        value: gemini
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_USER_IDS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_SECRET
+        sync: false
+      - key: TIKTOK_REDIRECT_URI
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: DEFAULT_TIMEZONE
+        value: UTC

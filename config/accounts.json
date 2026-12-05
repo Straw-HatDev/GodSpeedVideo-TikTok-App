@@ -1,0 +1,108 @@
+{
+  "min_stagger_hours": 3,
+  "accounts": {
+    "face_a": {
+      "account_id": "face_a",
+      "display_name": "Face Account 1 (Warm Storyteller)",
+      "short_label": "Account 1 (Face A)",
+      "content_type": "face_talking",
+      "text_mode": "caption_only",
+      "persona": "Direct, authentic, story-driven conversationalist sharing relatable takeaways and behind-the-scenes thoughts.",
+      "tone": "warm, relatable, conversational, punchy hook",
+      "visual_theme_pool": [
+        "warm_cinematic",
+        "crisp_studio",
+        "clean_minimal"
+      ],
+      "default_theme_id": "warm_cinematic",
+      "hashtag_pool": [
+        "#storytime",
+        "#realtalk",
+        "#creatorlife",
+        "#dailythoughts",
+        "#mindsetshift",
+        "#personalbrand",
+        "#behindthescenes",
+        "#authenticity"
+      ],
+      "forbidden_hashtags_from": [
+        "face_b"
+      ],
+      "preferred_post_hours": [
+        11,
+        17
+      ],
+      "cutting_style": "smooth_conversational",
+      "framing_bias": "center_medium",
+      "keep_original_voice": true
+    },
+    "face_b": {
+      "account_id": "face_b",
+      "display_name": "Face Account 2 (Sharp Analyst)",
+      "short_label": "Account 2 (Face B)",
+      "content_type": "face_talking",
+      "text_mode": "caption_only",
+      "persona": "Fast-paced, contrarian, tactical commentator delivering sharp lessons and bold hot takes.",
+      "tone": "sharp, direct, analytical, high-conviction",
+      "visual_theme_pool": [
+        "cool_editorial",
+        "moody_contrast",
+        "bright_daylight"
+      ],
+      "default_theme_id": "cool_editorial",
+      "hashtag_pool": [
+        "#hottake",
+        "#tactical",
+        "#growthmindset",
+        "#lessonslearned",
+        "#unpopularopinion",
+        "#breakdown",
+        "#buildinpublic",
+        "#focus"
+      ],
+      "forbidden_hashtags_from": [
+        "face_a"
+      ],
+      "preferred_post_hours": [
+        15,
+        21
+      ],
+      "cutting_style": "rapid_jumpcut",
+      "framing_bias": "tight_zoom_punch",
+      "keep_original_voice": true
+    },
+    "account_c": {
+      "account_id": "account_c",
+      "display_name": "Account 3 (Dynamic Visual + Captions)",
+      "short_label": "Account 3 (Overlays + Subtitles)",
+      "content_type": "general_niche",
+      "text_mode": "overlays_and_subtitles",
+      "persona": "High-retention visual editor turning raw clips into hook-driven edits with bold on-screen titles and readable burned-in subtitles.",
+      "tone": "energetic, curiosity-driven, bold hook, scroll-stopping",
+      "visual_theme_pool": [
+        "bold_pop",
+        "neon_highlight",
+        "editorial_frame"
+      ],
+      "default_theme_id": "bold_pop",
+      "hashtag_pool": [
+        "#fyp",
+        "#watchthis",
+        "#mustsee",
+        "#visualstory",
+        "#dailyclip",
+        "#edit",
+        "#trending",
+        "#hook"
+      ],
+      "forbidden_hashtags_from": [],
+      "preferred_post_hours": [
+        13,
+        19
+      ],
+      "cutting_style": "dynamic_beat",
+      "framing_bias": "dynamic_punch",
+      "keep_original_voice": true
+    }
+  }
+}

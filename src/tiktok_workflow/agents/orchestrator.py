@@ -1,0 +1,270 @@
+"""Multi-agent orchestrator managing per-account agents and Face A / Face B differentiation."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
+from tiktok_workflow.agents.base_agent import AccountAgent
+from tiktok_workflow.config import AccountsConfig
+from tiktok_workflow.models import (
+    EditPlan,
+    JobStatus,
+    TextMode,
+    VideoJob,
+    utc_now,
+)
+from tiktok_workflow.storage import WorkflowStorage
+from tiktok_workflow.video_editor import render_video
+
+
+def _parse_iso(ts: str) -> datetime:
+    parsed = datetime.fromisoformat(ts)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def resolve_target_accounts(target_selection: str) -> list[str]:
+    """Map Telegram account picker keys to ordered account IDs."""
+    mapping = {
+        "both_faces": ["face_a", "face_b"],
+        "face_a": ["face_a"],
+        "face_b": ["face_b"],
+        "account_c": ["account_c"],
+    }
+    if target_selection not in mapping:
+        raise ValueError(f"Unknown target selection: {target_selection!r}")
+    return mapping[target_selection]
+
+
+class AgentOrchestrator:
+    """Routes each video to dedicated account agents and guarantees multi-account uniqueness."""
+
+    def __init__(
+        self,
+        *,
+        accounts_config: AccountsConfig,
+        ai_provider: AIProvider,
+        storage: WorkflowStorage | None = None,
+        rendered_dir: Path | str = Path("data/rendered"),
+    ) -> None:
+        self.accounts_config = accounts_config
+        self.ai_provider = ai_provider
+        self.storage = storage
+        self.rendered_dir = Path(rendered_dir)
+        self.agents: dict[str, AccountAgent] = {
+            account_id: AccountAgent(profile=profile, ai_provider=ai_provider)
+            for account_id, profile in accounts_config.accounts.items()
+        }
+
+    def get_agent(self, account_id: str) -> AccountAgent:
+        if account_id not in self.agents:
+            raise KeyError(f"No agent registered for account_id {account_id!r}")
+        return self.agents[account_id]
+
+    async def plan_for_selection(
+        self,
+        *,
+        target_selection: str,
+        video_path: Path,
+        video_duration_sec: float,
+        base_scheduled_at: str | None = None,
+        theme_override: str | None = None,
+    ) -> list[tuple[EditPlan, str]]:
+        """Generate differentiated (EditPlan, scheduled_at_iso) pairs for target accounts."""
+        account_ids = resolve_target_accounts(target_selection)
+        base_dt = _parse_iso(base_scheduled_at) if base_scheduled_at else utc_now() + timedelta(minutes=15)
+
+        results: list[tuple[EditPlan, str]] = []
+        primary_plan: EditPlan | None = None
+        primary_schedule_iso: str | None = None
+
+        for idx, account_id in enumerate(account_ids):
+            agent = self.get_agent(account_id)
+            constraints: DifferentiationConstraints | None = None
+            apply_override = theme_override
+
+            if idx > 0 and primary_plan is not None:
+                constraints = DifferentiationConstraints(
+                    avoid_theme_id=primary_plan.theme_id,
+                    avoid_hashtags=list(primary_plan.hashtags),
+                    avoid_caption=primary_plan.caption,
+                    avoid_scheduled_at=primary_schedule_iso,
+                )
+                # When routing to both face accounts with a single theme override,
+                # keep Face B on a distinct theme from its own pool.
+                if apply_override == primary_plan.theme_id:
+                    apply_override = None
+
+            plan = await agent.generate_plan(
+                video_path=video_path,
+                video_duration_sec=video_duration_sec,
+                theme_override=apply_override,
+                constraints=constraints,
+            )
+
+            sched_dt = base_dt
+            if idx > 0 and primary_schedule_iso is not None:
+                min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
+                primary_dt = _parse_iso(primary_schedule_iso)
+                if abs(sched_dt - primary_dt) < min_gap:
+                    sched_dt = primary_dt + min_gap
+
+            sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
+            if idx == 0:
+                primary_plan = plan
+                primary_schedule_iso = sched_iso
+
+            results.append((plan, sched_iso))
+
+        if len(results) == 2:
+            results = self.ensure_differentiated_pair(results[0], results[1])
+        return results
+
+    def ensure_differentiated_pair(
+        self,
+        first: tuple[EditPlan, str],
+        second: tuple[EditPlan, str],
+    ) -> list[tuple[EditPlan, str]]:
+        """Post-validate Face A vs Face B so themes, tags, copy, framing, and times never collide."""
+        plan_a, sched_a = first
+        plan_b, sched_b = second
+        profile_b = self.accounts_config.get(plan_b.account_id)
+
+        # 1. Distinct visual theme
+        if plan_b.theme_id == plan_a.theme_id:
+            alternatives = [t for t in profile_b.visual_theme_pool if t != plan_a.theme_id]
+            if alternatives:
+                plan_b.theme_id = alternatives[0]
+
+        # 2. Zero hashtag overlap
+        tags_a_lower = {t.lower() for t in plan_a.hashtags}
+        unique_b = [t for t in plan_b.hashtags if t.lower() not in tags_a_lower]
+        seen_b = {t.lower() for t in unique_b}
+        for candidate in profile_b.hashtag_pool:
+            if len(unique_b) >= 5:
+                break
+            norm = candidate if candidate.startswith("#") else f"#{candidate}"
+            if norm.lower() not in tags_a_lower and norm.lower() not in seen_b:
+                unique_b.append(norm)
+                seen_b.add(norm.lower())
+        plan_b.hashtags = unique_b
+
+        # 3. Distinct caption
+        if plan_b.caption.strip().lower() == plan_a.caption.strip().lower():
+            plan_b.caption = f"Different angle: {plan_b.caption.strip()}"
+
+        # 4. Distinct zoom/cut framing if identical single segment
+        if (
+            len(plan_a.segments) == 1
+            and len(plan_b.segments) == 1
+            and abs(plan_a.segments[0].zoom_factor - plan_b.segments[0].zoom_factor) < 0.03
+        ):
+            plan_b.segments[0].zoom_factor = round(min(1.30, plan_a.segments[0].zoom_factor + 0.12), 2)
+
+        # 5. Enforce caption_only on both face accounts if configured
+        for plan in (plan_a, plan_b):
+            prof = self.accounts_config.get(plan.account_id)
+            if prof.text_mode == TextMode.CAPTION_ONLY:
+                plan.overlays = []
+                plan.subtitles = []
+
+        # 6. Staggered posting time
+        dt_a = _parse_iso(sched_a)
+        dt_b = _parse_iso(sched_b)
+        min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
+        if abs(dt_b - dt_a) < min_gap:
+            dt_b = dt_a + min_gap
+        sched_b = dt_b.astimezone(timezone.utc).isoformat()
+
+        return [(plan_a, sched_a), (plan_b, sched_b)]
+
+    async def create_and_render_jobs(
+        self,
+        *,
+        batch_id: str,
+        chat_id: int,
+        user_id: int,
+        target_selection: str,
+        source_video_path: Path,
+        video_duration_sec: float,
+        base_scheduled_at: str | None = None,
+        theme_override: str | None = None,
+        render: bool = True,
+    ) -> list[VideoJob]:
+        """Run agents, render per-account MP4 files, and persist awaiting-review VideoJobs."""
+        planned = await self.plan_for_selection(
+            target_selection=target_selection,
+            video_path=source_video_path,
+            video_duration_sec=video_duration_sec,
+            base_scheduled_at=base_scheduled_at,
+            theme_override=theme_override,
+        )
+
+        self.rendered_dir.mkdir(parents=True, exist_ok=True)
+        jobs: list[VideoJob] = []
+
+        for plan, sched_iso in planned:
+            job_id = uuid.uuid4().hex[:12]
+            output_path = self.rendered_dir / f"{batch_id}_{plan.account_id}_{job_id}.mp4"
+            profile = self.accounts_config.get(plan.account_id)
+
+            if render:
+                await render_video(
+                    source_path=source_video_path,
+                    output_path=output_path,
+                    edit_plan=plan,
+                    account_profile=profile,
+                )
+
+            job = VideoJob(
+                job_id=job_id,
+                batch_id=batch_id,
+                chat_id=chat_id,
+                user_id=user_id,
+                account_id=plan.account_id,
+                source_video_path=str(source_video_path),
+                rendered_video_path=str(output_path),
+                theme_id=plan.theme_id,
+                edit_plan_json=json.dumps(plan.to_dict()),
+                caption=plan.caption,
+                hashtags=list(plan.hashtags),
+                status=JobStatus.AWAITING_REVIEW,
+                scheduled_at=sched_iso,
+            )
+            if self.storage is not None:
+                self.storage.save_job(job)
+            jobs.append(job)
+
+        return jobs
+
+    async def rerender_job_with_theme(
+        self,
+        job: VideoJob,
+        new_theme_id: str,
+        *,
+        render: bool = True,
+    ) -> VideoJob:
+        """Apply a different visual theme to an existing job and re-render its video."""
+        plan = EditPlan.from_dict(json.loads(job.edit_plan_json))
+        plan.theme_id = new_theme_id
+        profile = self.accounts_config.get(job.account_id)
+
+        output_path = Path(job.rendered_video_path)
+        if render:
+            await render_video(
+                source_path=Path(job.source_video_path),
+                output_path=output_path,
+                edit_plan=plan,
+                account_profile=profile,
+            )
+
+        job.theme_id = new_theme_id
+        job.edit_plan_json = json.dumps(plan.to_dict())
+        if self.storage is not None:
+            self.storage.save_job(job)
+        return job

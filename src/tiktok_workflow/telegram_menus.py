@@ -1,0 +1,540 @@
+"""Pure-Python interactive Telegram menu state machine and keyboard specifications."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+
+from tiktok_workflow.agents.orchestrator import AgentOrchestrator, resolve_target_accounts
+from tiktok_workflow.config import AccountsConfig
+from tiktok_workflow.models import (
+    JobStatus,
+    SessionStep,
+    TelegramSession,
+    VideoJob,
+    resolve_timezone,
+    utc_now,
+)
+from tiktok_workflow.storage import WorkflowStorage
+from tiktok_workflow.themes import get_theme, list_themes_for_account
+
+
+@dataclass(frozen=True, slots=True)
+class MenuButton:
+    """Platform-agnostic inline button descriptor."""
+
+    text: str
+    callback_data: str
+
+
+@dataclass(slots=True)
+class MenuResponse:
+    """Menu reply rendered by the Telegram bot adapter."""
+
+    text: str
+    buttons: list[list[MenuButton]] = field(default_factory=list)
+    jobs: list[VideoJob] = field(default_factory=list)
+    should_send_previews: bool = False
+
+
+def parse_schedule_choice(
+    choice: str,
+    *,
+    now_utc: datetime | None = None,
+    tz: tzinfo | None = None,
+    preferred_hours: list[int] | None = None,
+) -> datetime:
+    """Resolve a quick-schedule menu key into a UTC datetime."""
+    now = (now_utc or utc_now()).astimezone(timezone.utc)
+    zone = tz or timezone.utc
+    local_now = now.astimezone(zone)
+
+    if choice == "now":
+        return now
+    if choice == "1h":
+        return now + timedelta(hours=1)
+    if choice == "today19":
+        target = local_now.replace(hour=19, minute=0, second=0, microsecond=0)
+        if target <= local_now + timedelta(minutes=5):
+            target += timedelta(days=1)
+        return target.astimezone(timezone.utc)
+    if choice == "tom09":
+        target = (local_now + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+        return target.astimezone(timezone.utc)
+    if choice == "auto":
+        hours = sorted(set(preferred_hours or [11, 17]))
+        candidates: list[datetime] = []
+        for day_offset in (0, 1):
+            base_day = local_now + timedelta(days=day_offset)
+            for hr in hours:
+                slot = base_day.replace(hour=hr, minute=0, second=0, microsecond=0)
+                if slot >= local_now + timedelta(minutes=15):
+                    candidates.append(slot)
+        chosen = min(candidates) if candidates else local_now + timedelta(minutes=30)
+        return chosen.astimezone(timezone.utc)
+
+    raise ValueError(f"Unknown schedule choice: {choice!r}")
+
+
+def parse_custom_datetime(
+    text: str,
+    *,
+    tz: tzinfo | None = None,
+    now_utc: datetime | None = None,
+) -> datetime:
+    """Parse user-entered schedule timestamps like '2026-12-06 18:30', '18:30', or 'in 2h'."""
+    raw = text.strip()
+    now = (now_utc or utc_now()).astimezone(timezone.utc)
+    zone = tz or timezone.utc
+    local_now = now.astimezone(zone)
+
+    rel_match = re.fullmatch(r"in\s+(\d+)\s*([mh])", raw, flags=re.IGNORECASE)
+    if rel_match:
+        qty = int(rel_match.group(1))
+        unit = rel_match.group(2).lower()
+        delta = timedelta(minutes=qty) if unit == "m" else timedelta(hours=qty)
+        return now + delta
+
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            naive = datetime.strptime(raw, fmt)
+            return naive.replace(tzinfo=zone).astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+    time_only = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if time_only:
+        hour = int(time_only.group(1))
+        minute = int(time_only.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("Hour must be 0-23 and minute 0-59.")
+        candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= local_now:
+            candidate += timedelta(days=1)
+        return candidate.astimezone(timezone.utc)
+
+    raise ValueError(
+        "Unrecognized date/time. Try 'YYYY-MM-DD HH:MM' (e.g. 2026-12-06 18:30), "
+        "'19:30', or 'in 2h'."
+    )
+
+
+def parse_caption_and_hashtags(text: str) -> tuple[str, list[str]]:
+    """Split user-supplied post text into body caption and normalized #hashtags."""
+    tags = re.findall(r"#\w+", text)
+    seen: set[str] = set()
+    clean_tags: list[str] = []
+    for tag in tags:
+        low = tag.lower()
+        if low not in seen:
+            seen.add(low)
+            clean_tags.append(tag)
+
+    body = re.sub(r"#\w+", "", text)
+    body = re.sub(r"[ \t]+\n", "\n", body)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return body, clean_tags
+
+
+class MenuEngine:
+    """Drives the interactive Telegram button workflow across accounts, themes, and schedules."""
+
+    def __init__(
+        self,
+        *,
+        storage: WorkflowStorage,
+        accounts_config: AccountsConfig,
+        orchestrator: AgentOrchestrator,
+        timezone_name: str = "UTC",
+    ) -> None:
+        self.storage = storage
+        self.accounts_config = accounts_config
+        self.orchestrator = orchestrator
+        self.tz = resolve_timezone(timezone_name)
+
+    def start_video_session(
+        self,
+        *,
+        chat_id: int,
+        user_id: int,
+        source_video_path: str | Path,
+        video_duration_sec: float,
+    ) -> tuple[TelegramSession, MenuResponse]:
+        session_id = uuid.uuid4().hex[:10]
+        session = TelegramSession(
+            session_id=session_id,
+            chat_id=chat_id,
+            user_id=user_id,
+            source_video_path=str(source_video_path),
+            video_duration_sec=float(video_duration_sec),
+            state=SessionStep.SELECT_ACCOUNT,
+        )
+        self.storage.save_session(session)
+        return session, self._account_picker_menu(session)
+
+    def _account_picker_menu(self, session: TelegramSession) -> MenuResponse:
+        sid = session.session_id
+        return MenuResponse(
+            text=(
+                f"Video received ({session.video_duration_sec:.1f}s).\n"
+                "Which TikTok account(s) should edit and schedule this clip?"
+            ),
+            buttons=[
+                [MenuButton("Both Face Accounts (1 & 2 — Differentiated)", f"acct:{sid}:both_faces")],
+                [
+                    MenuButton("Account 1 (Face A)", f"acct:{sid}:face_a"),
+                    MenuButton("Account 2 (Face B)", f"acct:{sid}:face_b"),
+                ],
+                [MenuButton("Account 3 (Overlays + Subtitles)", f"acct:{sid}:account_c")],
+            ],
+        )
+
+    def _theme_picker_menu(self, session: TelegramSession) -> MenuResponse:
+        sid = session.session_id
+        account_ids = resolve_target_accounts(session.target_selection)
+        rows: list[list[MenuButton]] = [
+            [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
+        ]
+        if len(account_ids) == 1:
+            profile = self.accounts_config.get(account_ids[0])
+            for preset in list_themes_for_account(profile):
+                rows.append([MenuButton(f"{preset.name} — {preset.description[:32]}", f"theme:{sid}:{preset.theme_id}")])
+            prompt = (
+                f"Selected: {profile.display_name}\n"
+                "Pick a visual theme or let the AI agent choose automatically:"
+            )
+        else:
+            profile_a = self.accounts_config.get(account_ids[0])
+            for preset in list_themes_for_account(profile_a):
+                rows.append([MenuButton(f"Face 1: {preset.name} (Face 2 auto-diff)", f"theme:{sid}:{preset.theme_id}")])
+            prompt = (
+                "Selected: Both Face Accounts (1 & 2)\n"
+                "Pick a theme preference or let each agent pick distinct themes automatically:"
+            )
+        return MenuResponse(text=prompt, buttons=rows)
+
+    def _schedule_picker_menu(self, session: TelegramSession) -> MenuResponse:
+        sid = session.session_id
+        return MenuResponse(
+            text=(
+                "When should this be uploaded to your TikTok Drafts / Inbox?\n"
+                "(If Both Face Accounts are selected, Account 2 automatically staggers +3h later.)"
+            ),
+            buttons=[
+                [MenuButton("Next Recommended Slot (Auto-Staggered)", f"sched:{sid}:auto")],
+                [
+                    MenuButton("In 1 Hour", f"sched:{sid}:1h"),
+                    MenuButton("Today 19:00", f"sched:{sid}:today19"),
+                ],
+                [
+                    MenuButton("Tomorrow 09:00", f"sched:{sid}:tom09"),
+                    MenuButton("Custom Date/Time", f"sched:{sid}:custom"),
+                ],
+                [MenuButton("Send to Drafts Now", f"sched:{sid}:now")],
+            ],
+        )
+
+    def _review_menu(self, session: TelegramSession, jobs: list[VideoJob]) -> MenuResponse:
+        sid = session.session_id
+        lines = ["AI Edits Ready for Review:\n"]
+        for job in jobs:
+            profile = self.accounts_config.get(job.account_id)
+            theme_name = get_theme(job.theme_id).name
+            local_dt = datetime.fromisoformat(job.scheduled_at).astimezone(self.tz)
+            lines.append(
+                f"• {profile.short_label} [{theme_name}]\n"
+                f"  Draft time: {local_dt.strftime('%Y-%m-%d %H:%M %Z')}\n"
+                f"  Caption: {job.caption}\n"
+                f"  Hashtags: {' '.join(job.hashtags)}\n"
+            )
+        return MenuResponse(
+            text="\n".join(lines).strip(),
+            buttons=[
+                [MenuButton("Approve & Schedule", f"rev:{sid}:approve")],
+                [
+                    MenuButton("Edit Caption/Hashtags", f"rev:{sid}:edit_cap"),
+                    MenuButton("Change Theme & Re-render", f"rev:{sid}:retheme"),
+                ],
+                [
+                    MenuButton("Reschedule", f"rev:{sid}:resched"),
+                    MenuButton("Cancel", f"rev:{sid}:cancel"),
+                ],
+            ],
+            jobs=jobs,
+            should_send_previews=True,
+        )
+
+    async def handle_callback(
+        self,
+        callback_data: str,
+        *,
+        render: bool = True,
+        now_utc: datetime | None = None,
+    ) -> MenuResponse:
+        parts = callback_data.split(":")
+        if len(parts) < 3:
+            return MenuResponse(text="Invalid menu action.")
+
+        action, sid = parts[0], parts[1]
+        session = self.storage.get_session(sid)
+        if session is None:
+            return MenuResponse(text="This menu session expired. Send a new video to start again.")
+
+        if action == "acct":
+            target = parts[2]
+            resolve_target_accounts(target)  # validates selection
+            session.target_selection = target
+            session.state = SessionStep.SELECT_THEME
+            self.storage.save_session(session)
+            return self._theme_picker_menu(session)
+
+        if action == "theme":
+            theme_choice = parts[2]
+            session.selected_theme_override = None if theme_choice == "auto" else theme_choice
+            session.state = SessionStep.SELECT_SCHEDULE
+            self.storage.save_session(session)
+            return self._schedule_picker_menu(session)
+
+        if action == "sched":
+            choice = parts[2]
+            if choice == "custom":
+                session.state = SessionStep.AWAITING_CUSTOM_TIME
+                self.storage.save_session(session)
+                return MenuResponse(
+                    text=(
+                        "Reply with your desired date & time (e.g. `2026-12-06 18:30`, "
+                        "`19:30`, or `in 2h`)."
+                    )
+                )
+
+            target_accounts = resolve_target_accounts(session.target_selection)
+            primary_profile = self.accounts_config.get(target_accounts[0])
+            sched_dt = parse_schedule_choice(
+                choice,
+                now_utc=now_utc,
+                tz=self.tz,
+                preferred_hours=primary_profile.preferred_post_hours,
+            )
+            session.scheduled_at_iso = sched_dt.isoformat()
+            return await self._process_and_present_review(session, render=render)
+
+        if action == "rev":
+            sub = parts[2]
+            jobs = self._load_session_jobs(session)
+            if sub == "approve":
+                for job in jobs:
+                    self.storage.update_job_status(job.job_id, JobStatus.APPROVED)
+                session.state = SessionStep.COMPLETED
+                self.storage.save_session(session)
+                updated_jobs = self._load_session_jobs(session)
+                summary = "\n".join(
+                    f"• {self.accounts_config.get(j.account_id).short_label}: {j.scheduled_at}"
+                    for j in updated_jobs
+                )
+                return MenuResponse(
+                    text=(
+                        "Approved & Scheduled! The 24/7 cloud scheduler will upload your "
+                        "video(s) to TikTok Drafts at:\n" + summary
+                    ),
+                    jobs=updated_jobs,
+                )
+
+            if sub == "cancel":
+                for job in jobs:
+                    self.storage.update_job_status(job.job_id, JobStatus.CANCELLED)
+                session.state = SessionStep.COMPLETED
+                self.storage.save_session(session)
+                return MenuResponse(text="Cancelled. No drafts were scheduled.")
+
+            if sub == "edit_cap":
+                if len(jobs) == 1:
+                    session.editing_job_id = jobs[0].job_id
+                    session.state = SessionStep.AWAITING_CAPTION_EDIT
+                    self.storage.save_session(session)
+                    return MenuResponse(
+                        text=(
+                            f"Send the new caption and #hashtags for "
+                            f"{self.accounts_config.get(jobs[0].account_id).short_label}:"
+                        )
+                    )
+                return MenuResponse(
+                    text="Which account's caption & hashtags do you want to edit?",
+                    buttons=[
+                        [MenuButton(self.accounts_config.get(j.account_id).short_label, f"jobcap:{sid}:{j.job_id}")]
+                        for j in jobs
+                    ],
+                )
+
+            if sub == "retheme":
+                if len(jobs) == 1:
+                    return self._theme_options_for_job(session, jobs[0])
+                return MenuResponse(
+                    text="Which account's visual theme do you want to change and re-render?",
+                    buttons=[
+                        [MenuButton(self.accounts_config.get(j.account_id).short_label, f"jobthm:{sid}:{j.job_id}")]
+                        for j in jobs
+                    ],
+                )
+
+            if sub == "resched":
+                if len(jobs) == 1:
+                    session.editing_job_id = jobs[0].job_id
+                    session.state = SessionStep.AWAITING_RESCHEDULE_TIME
+                    self.storage.save_session(session)
+                    return MenuResponse(
+                        text=(
+                            f"Send the new schedule time for "
+                            f"{self.accounts_config.get(jobs[0].account_id).short_label} "
+                            "(e.g. `2026-12-06 18:30`, `19:30`, or `in 3h`):"
+                        )
+                    )
+                return MenuResponse(
+                    text="Which account do you want to reschedule?",
+                    buttons=[
+                        [MenuButton(self.accounts_config.get(j.account_id).short_label, f"jobsch:{sid}:{j.job_id}")]
+                        for j in jobs
+                    ],
+                )
+
+        if action == "jobcap":
+            job_id = parts[2]
+            session.editing_job_id = job_id
+            session.state = SessionStep.AWAITING_CAPTION_EDIT
+            self.storage.save_session(session)
+            job = self.storage.get_job(job_id)
+            label = self.accounts_config.get(job.account_id).short_label if job else job_id
+            return MenuResponse(text=f"Send the new caption and #hashtags for {label}:")
+
+        if action == "jobsch":
+            job_id = parts[2]
+            session.editing_job_id = job_id
+            session.state = SessionStep.AWAITING_RESCHEDULE_TIME
+            self.storage.save_session(session)
+            job = self.storage.get_job(job_id)
+            label = self.accounts_config.get(job.account_id).short_label if job else job_id
+            return MenuResponse(text=f"Send the new schedule time for {label}:")
+
+        if action == "jobthm":
+            job_id = parts[2]
+            job = self.storage.get_job(job_id)
+            if job is None:
+                return MenuResponse(text="Job not found.")
+            return self._theme_options_for_job(session, job)
+
+        if action == "setthm" and len(parts) >= 4:
+            job_id, new_theme_id = parts[2], parts[3]
+            job = self.storage.get_job(job_id)
+            if job is None:
+                return MenuResponse(text="Job not found.")
+            await self.orchestrator.rerender_job_with_theme(job, new_theme_id, render=render)
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(session, self._load_session_jobs(session))
+
+        return MenuResponse(text="Unsupported menu action.")
+
+    def _theme_options_for_job(self, session: TelegramSession, job: VideoJob) -> MenuResponse:
+        sid = session.session_id
+        profile = self.accounts_config.get(job.account_id)
+        rows = [
+            [
+                MenuButton(
+                    preset.name,
+                    f"setthm:{sid}:{job.job_id}:{preset.theme_id}",
+                )
+            ]
+            for preset in list_themes_for_account(profile)
+        ]
+        return MenuResponse(
+            text=f"Pick a new theme for {profile.short_label} (will re-render video):",
+            buttons=rows,
+        )
+
+    async def handle_text_input(
+        self,
+        *,
+        chat_id: int,
+        text: str,
+        render: bool = True,
+        now_utc: datetime | None = None,
+    ) -> MenuResponse | None:
+        """Handle text replies when a session expects custom time or caption editing."""
+        session = self.storage.get_latest_session_for_chat(chat_id)
+        if session is None:
+            return None
+
+        if session.state == SessionStep.AWAITING_CUSTOM_TIME:
+            try:
+                dt = parse_custom_datetime(text, tz=self.tz, now_utc=now_utc)
+            except ValueError as exc:
+                return MenuResponse(text=str(exc))
+            session.scheduled_at_iso = dt.isoformat()
+            return await self._process_and_present_review(session, render=render)
+
+        if session.state == SessionStep.AWAITING_CAPTION_EDIT and session.editing_job_id:
+            job = self.storage.get_job(session.editing_job_id)
+            if job is None:
+                return MenuResponse(text="Job not found.")
+            caption, tags = parse_caption_and_hashtags(text)
+            if caption:
+                job.caption = caption
+            if tags:
+                job.hashtags = tags
+            self.storage.save_job(job)
+            session.editing_job_id = None
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(session, self._load_session_jobs(session))
+
+        if session.state == SessionStep.AWAITING_RESCHEDULE_TIME and session.editing_job_id:
+            job = self.storage.get_job(session.editing_job_id)
+            if job is None:
+                return MenuResponse(text="Job not found.")
+            try:
+                dt = parse_custom_datetime(text, tz=self.tz, now_utc=now_utc)
+            except ValueError as exc:
+                return MenuResponse(text=str(exc))
+            job.scheduled_at = dt.isoformat()
+            self.storage.save_job(job)
+            session.editing_job_id = None
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(session, self._load_session_jobs(session))
+
+        return None
+
+    async def _process_and_present_review(
+        self,
+        session: TelegramSession,
+        *,
+        render: bool,
+    ) -> MenuResponse:
+        session.state = SessionStep.PROCESSING
+        self.storage.save_session(session)
+
+        jobs = await self.orchestrator.create_and_render_jobs(
+            batch_id=session.session_id,
+            chat_id=session.chat_id,
+            user_id=session.user_id,
+            target_selection=session.target_selection,
+            source_video_path=Path(session.source_video_path),
+            video_duration_sec=session.video_duration_sec,
+            base_scheduled_at=session.scheduled_at_iso,
+            theme_override=session.selected_theme_override,
+            render=render,
+        )
+        session.active_job_ids = [j.job_id for j in jobs]
+        session.state = SessionStep.REVIEW
+        self.storage.save_session(session)
+        return self._review_menu(session, jobs)
+
+    def _load_session_jobs(self, session: TelegramSession) -> list[VideoJob]:
+        jobs: list[VideoJob] = []
+        for jid in session.active_job_ids:
+            job = self.storage.get_job(jid)
+            if job is not None:
+                jobs.append(job)
+        return jobs
