@@ -10,15 +10,18 @@ from pathlib import Path
 
 from tiktok_workflow.agents.orchestrator import AgentOrchestrator, resolve_target_accounts
 from tiktok_workflow.config import AccountsConfig
+from tiktok_workflow.faceless import TRENDING_HOOK_FORMATS
 from tiktok_workflow.learning import LearningEngine, parse_performance_text
 from tiktok_workflow.models import (
     JobStatus,
+    PublishTarget,
     SessionStep,
     TelegramSession,
     VideoJob,
     resolve_timezone,
     utc_now,
 )
+from tiktok_workflow.music import MusicLibrary, MusicTrack, format_track_label
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.themes import get_theme, list_themes_for_account
 
@@ -53,8 +56,12 @@ def parse_schedule_choice(
     zone = tz or timezone.utc
     local_now = now.astimezone(zone)
 
-    if choice == "now":
+    if choice in ("now", "draft", "direct"):
         return now
+    if choice == "direct_4h":
+        return now + timedelta(hours=4)
+    if choice == "direct_8h":
+        return now + timedelta(hours=8)
     if choice == "1h":
         return now + timedelta(hours=1)
     if choice == "today19":
@@ -151,6 +158,7 @@ class MenuEngine:
         orchestrator: AgentOrchestrator,
         timezone_name: str = "UTC",
         learning_engine: LearningEngine | None = None,
+        music_library: MusicLibrary | None = None,
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
@@ -160,6 +168,7 @@ class MenuEngine:
             storage=storage,
             accounts_config=accounts_config,
         )
+        self.music_library = music_library or MusicLibrary(storage.db_path.parent / "music")
 
     def start_video_session(
         self,
@@ -180,6 +189,64 @@ class MenuEngine:
         )
         self.storage.save_session(session)
         return session, self._account_picker_menu(session)
+
+    def start_faceless_session(
+        self,
+        *,
+        chat_id: int,
+        user_id: int,
+        topic: str | None = None,
+        account_id: str = "face_b",
+    ) -> tuple[TelegramSession, MenuResponse]:
+        """Start a Quantum Carrot faceless narrated clip creation session."""
+        session_id = uuid.uuid4().hex[:10]
+        cleaned_topic = (topic or "").strip() or None
+        if cleaned_topic:
+            session = TelegramSession(
+                session_id=session_id,
+                chat_id=chat_id,
+                user_id=user_id,
+                source_video_path="",
+                video_duration_sec=0.0,
+                target_selection=account_id,
+                state=SessionStep.SELECT_THEME,
+                session_mode="faceless",
+                faceless_topic=cleaned_topic,
+                faceless_hook_style="trending_auto",
+            )
+            self.storage.save_session(session)
+            return session, self._theme_picker_menu(session)
+
+        session = TelegramSession(
+            session_id=session_id,
+            chat_id=chat_id,
+            user_id=user_id,
+            source_video_path="",
+            video_duration_sec=0.0,
+            target_selection=account_id,
+            state=SessionStep.SELECT_FACELESS_STYLE,
+            session_mode="faceless",
+        )
+        self.storage.save_session(session)
+        return session, self._faceless_style_picker_menu(session)
+
+    def _faceless_style_picker_menu(self, session: TelegramSession) -> MenuResponse:
+        sid = session.session_id
+        profile = self.accounts_config.get(session.target_selection or "face_b")
+        rows = [
+            [MenuButton(fmt.label, f"fls:{sid}:{fmt.style_id}")]
+            for fmt in TRENDING_HOOK_FORMATS.values()
+        ]
+        rows.append([MenuButton("✍️ Custom Topic / Script Idea", f"fls:{sid}:custom")])
+        return MenuResponse(
+            text=(
+                f"{profile.display_name} — Faceless Narrated Clip Studio\n\n"
+                "Gemini will write a viral TikTok script using trending hook patterns, "
+                "generate custom 9:16 visuals with smooth camera motion, and record a voiceover.\n\n"
+                "Choose a trending viral hook format or enter your own topic:"
+            ),
+            buttons=rows,
+        )
 
     def _account_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
@@ -219,10 +286,21 @@ class MenuEngine:
                             for p in themes[idx : idx + 2]
                         ]
                     )
-                prompt = (
-                    f"Selected: {profile.display_name} (Unrestricted Creative Mode)\n"
-                    "Let the AI creative director choose the best look & FX automatically, or pick a theme:"
-                )
+                    prompt = (
+                        f"Selected: {profile.display_name} (Unrestricted Creative Mode)\n"
+                        "Let the AI creative director choose the best look & FX automatically, or pick a theme:"
+                    )
+                if session.session_mode == "faceless":
+                    if session.faceless_topic:
+                        detail = f"Topic: {session.faceless_topic}"
+                    else:
+                        fmt = TRENDING_HOOK_FORMATS.get(session.faceless_hook_style or "trending_auto")
+                        detail = f"Hook style: {fmt.label if fmt else 'Trending TikTok Auto-Pick'}"
+                    prompt = (
+                        f"{profile.display_name} — Faceless Narrated Clip\n"
+                        f"{detail}\n\n"
+                        "Let the AI creative director pick the visual theme & FX, or choose one:"
+                    )
             else:
                 rows = [
                     [MenuButton("AI Auto-Pick Theme (Recommended)", f"theme:{sid}:auto")]
@@ -275,37 +353,61 @@ class MenuEngine:
             )
         return MenuResponse(text=prompt, buttons=rows)
 
-    def _schedule_picker_menu(self, session: TelegramSession) -> MenuResponse:
+    def _music_picker_menu(
+        self,
+        session: TelegramSession,
+        *,
+        note: str | None = None,
+    ) -> MenuResponse:
         sid = session.session_id
-        a_label = self.accounts_config.get("face_a").short_label
-        b_label = self.accounts_config.get("face_b").short_label
-        c_label = self.accounts_config.get("account_c").short_label
-        stagger_hours = self.accounts_config.min_stagger_hours
-        if session.target_selection == "all_accounts":
-            stagger_note = (
-                f"(All 3 accounts stagger +{stagger_hours}h apart: "
-                f"{a_label} → {c_label} → {b_label}.)"
+        tracks = self.music_library.list_tracks()[:8]
+        rows: list[list[MenuButton]] = [
+            [MenuButton("No Music (Original Audio / TikTok Drafts)", f"mus:{sid}:none")],
+            [MenuButton("Upload Audio Track (MP3 / Audio)", f"mus:{sid}:upload")],
+        ]
+        for track in tracks:
+            rows.append([MenuButton(f"🎵 {track.name[:36]}", f"mus:{sid}:{track.track_id}")])
+
+        if tracks:
+            body = (
+                "Background Music (Optional):\n"
+                "Pick a saved track or upload a new audio file.\n"
+                "Selected music blends softly under your voice while highlighting vocals "
+                "and muffling background noise."
             )
         else:
-            stagger_note = (
-                f"(If both accounts are selected, {c_label} automatically staggers +{stagger_hours}h later.)"
+            body = (
+                "Background Music (Optional):\n"
+                "No saved tracks in your library yet.\n"
+                "Upload an MP3/audio file to save & blend softly under your voice "
+                "(vocals boosted, background noise muffled), or choose No Music to pick "
+                "a trending sound in TikTok Drafts."
             )
+        text = f"{note}\n\n{body}" if note else body
+        return MenuResponse(text=text, buttons=rows)
+
+    def _schedule_picker_menu(
+        self,
+        session: TelegramSession,
+        *,
+        header_note: str | None = None,
+    ) -> MenuResponse:
+        sid = session.session_id
+        prefix = f"{header_note}\n\n" if header_note else ""
         return MenuResponse(
             text=(
-                "When should this be uploaded to your TikTok Drafts / Inbox?\n"
-                f"{stagger_note}"
+                f"{prefix}"
+                "Where and when should this be posted?\n"
+                "(Now options upload straight away across your selected accounts; "
+                "4h / 8h post directly to your account.)"
             ),
             buttons=[
-                [MenuButton("Next Recommended Slot (Auto-Staggered)", f"sched:{sid}:auto")],
+                [MenuButton("📥 Send to Drafts Now", f"sched:{sid}:draft")],
+                [MenuButton("🚀 Post to Account Now", f"sched:{sid}:direct")],
                 [
-                    MenuButton("In 1 Hour", f"sched:{sid}:1h"),
-                    MenuButton("Today 19:00", f"sched:{sid}:today19"),
+                    MenuButton("⏰ Post to Account in 4h", f"sched:{sid}:direct_4h"),
+                    MenuButton("⏰ Post to Account in 8h", f"sched:{sid}:direct_8h"),
                 ],
-                [
-                    MenuButton("Tomorrow 09:00", f"sched:{sid}:tom09"),
-                    MenuButton("Custom Date/Time", f"sched:{sid}:custom"),
-                ],
-                [MenuButton("Send to Drafts Now", f"sched:{sid}:now")],
             ],
         )
 
@@ -319,20 +421,34 @@ class MenuEngine:
     ) -> MenuResponse:
         sid = session.session_id
         lines = [f"{header}\n"]
+        now_utc = utc_now()
         for job in jobs:
             profile = self.accounts_config.get(job.account_id)
             theme_name = get_theme(job.theme_id).name
+            music_label = format_track_label(job.music_path)
+            target_label = (
+                "🚀 Direct Post to Account"
+                if job.publish_target == PublishTarget.DIRECT
+                else "📥 TikTok Drafts / Inbox"
+            )
             local_dt = datetime.fromisoformat(job.scheduled_at).astimezone(self.tz)
+            time_label = (
+                "Straight away (on approve)"
+                if local_dt <= now_utc + timedelta(minutes=2)
+                else local_dt.strftime("%Y-%m-%d %H:%M %Z")
+            )
             lines.append(
                 f"• {profile.short_label} [{theme_name}]\n"
-                f"  Draft time: {local_dt.strftime('%Y-%m-%d %H:%M %Z')}\n"
+                f"  Target: {target_label}\n"
+                f"  Music: {music_label}\n"
+                f"  Time: {time_label}\n"
                 f"  Caption: {job.caption}\n"
                 f"  Hashtags: {' '.join(job.hashtags)}\n"
             )
         return MenuResponse(
             text="\n".join(lines).strip(),
             buttons=[
-                [MenuButton("Approve & Schedule", f"rev:{sid}:approve")],
+                [MenuButton("Approve & Post", f"rev:{sid}:approve")],
                 [
                     MenuButton("👍 Great Edit", f"rev:{sid}:rate_up"),
                     MenuButton("👎 Teach / Note", f"rev:{sid}:rate_down"),
@@ -342,9 +458,10 @@ class MenuEngine:
                     MenuButton("Change Theme & Re-render", f"rev:{sid}:retheme"),
                 ],
                 [
+                    MenuButton("Change Music & Re-render", f"rev:{sid}:remusic"),
                     MenuButton("Reschedule", f"rev:{sid}:resched"),
-                    MenuButton("Cancel", f"rev:{sid}:cancel"),
                 ],
+                [MenuButton("Cancel", f"rev:{sid}:cancel")],
             ],
             jobs=jobs,
             should_send_previews=send_previews,
@@ -352,7 +469,11 @@ class MenuEngine:
 
     def build_perf_picker_menu(self, chat_id: int) -> MenuResponse:
         recent = self.storage.list_recent_jobs(chat_id=chat_id, limit=8)
-        eligible = [j for j in recent if j.status in (JobStatus.SENT_TO_INBOX, JobStatus.APPROVED)]
+        eligible = [
+            j
+            for j in recent
+            if j.status in (JobStatus.SENT_TO_INBOX, JobStatus.PUBLISHED, JobStatus.APPROVED)
+        ]
         if not eligible:
             return MenuResponse(text="No posted or scheduled videos found yet. Send a video first!")
         rows: list[list[MenuButton]] = []
@@ -401,7 +522,11 @@ class MenuEngine:
         if target_job is None:
             recent = self.storage.list_recent_jobs(chat_id=chat_id, limit=10)
             for candidate in recent:
-                if candidate.status in (JobStatus.SENT_TO_INBOX, JobStatus.APPROVED):
+                if candidate.status in (
+                    JobStatus.SENT_TO_INBOX,
+                    JobStatus.PUBLISHED,
+                    JobStatus.APPROVED,
+                ):
                     target_job = candidate
                     break
 
@@ -468,12 +593,63 @@ class MenuEngine:
             self.storage.save_session(session)
             return self._theme_picker_menu(session)
 
+        if action == "fls":
+            style = parts[2]
+            if style == "custom":
+                session.state = SessionStep.AWAITING_FACELESS_TOPIC
+                self.storage.save_session(session)
+                return MenuResponse(
+                    text=(
+                        "Send your topic or rough script idea for Quantum Carrot "
+                        "(e.g. 'why most creators burn out after 30 days' or 'a weird historical coincidence'):"
+                    )
+                )
+            if style not in TRENDING_HOOK_FORMATS:
+                return MenuResponse(text="Unknown faceless hook style.")
+            session.faceless_hook_style = style
+            session.faceless_topic = None
+            session.state = SessionStep.SELECT_THEME
+            self.storage.save_session(session)
+            return self._theme_picker_menu(session)
+
         if action == "theme":
             theme_choice = parts[2]
             session.selected_theme_override = None if theme_choice == "auto" else theme_choice
+            session.state = SessionStep.SELECT_MUSIC
+            self.storage.save_session(session)
+            return self._music_picker_menu(session)
+
+        if action == "mus":
+            choice = parts[2]
+            if choice == "none":
+                session.selected_music_path = None
+                session.state = SessionStep.SELECT_SCHEDULE
+                self.storage.save_session(session)
+                return self._schedule_picker_menu(session)
+            if choice == "upload":
+                session.state = SessionStep.AWAITING_MUSIC_UPLOAD
+                self.storage.save_session(session)
+                return MenuResponse(
+                    text=(
+                        "Send an audio file (MP3, M4A, WAV, OGG, or Voice) right here.\n"
+                        "It will be saved to your reusable music library and mixed softly "
+                        "under your video with vocal boost & noise reduction."
+                    ),
+                    buttons=[[MenuButton("Skip / No Music", f"mus:{sid}:none")]],
+                )
+            track = self.music_library.get_track(choice)
+            if track is None:
+                return self._music_picker_menu(
+                    session,
+                    note="That track was no longer found in the library. Please pick another:",
+                )
+            session.selected_music_path = str(track.path)
             session.state = SessionStep.SELECT_SCHEDULE
             self.storage.save_session(session)
-            return self._schedule_picker_menu(session)
+            return self._schedule_picker_menu(
+                session,
+                header_note=f"Music selected: {track.name}",
+            )
 
         if action == "sched":
             choice = parts[2]
@@ -487,6 +663,11 @@ class MenuEngine:
                     )
                 )
 
+            session.publish_target = (
+                PublishTarget.DIRECT
+                if choice in ("direct", "direct_4h", "direct_8h")
+                else PublishTarget.DRAFT
+            )
             target_accounts = resolve_target_accounts(session.target_selection)
             primary_profile = self.accounts_config.get(target_accounts[0])
             sched_dt = parse_schedule_choice(
@@ -496,7 +677,8 @@ class MenuEngine:
                 preferred_hours=primary_profile.preferred_post_hours,
             )
             session.scheduled_at_iso = sched_dt.isoformat()
-            return await self._process_and_present_review(session, render=render)
+            stagger = choice not in ("draft", "direct", "direct_4h", "direct_8h", "now")
+            return await self._process_and_present_review(session, render=render, stagger=stagger)
 
         if action == "rev":
             sub = parts[2]
@@ -516,14 +698,26 @@ class MenuEngine:
                 session.state = SessionStep.COMPLETED
                 self.storage.save_session(session)
                 updated_jobs = self._load_session_jobs(session)
-                summary = "\n".join(
-                    f"• {self.accounts_config.get(j.account_id).short_label}: {j.scheduled_at}"
-                    for j in updated_jobs
-                )
+                now_check = utc_now()
+                summary_lines: list[str] = []
+                for j in updated_jobs:
+                    dest = (
+                        "Direct Post to Account"
+                        if j.publish_target == PublishTarget.DIRECT
+                        else "TikTok Drafts"
+                    )
+                    j_dt = datetime.fromisoformat(j.scheduled_at)
+                    when = (
+                        "Straight away"
+                        if j_dt <= now_check + timedelta(minutes=2)
+                        else j_dt.astimezone(self.tz).strftime("%Y-%m-%d %H:%M %Z")
+                    )
+                    summary_lines.append(
+                        f"• {self.accounts_config.get(j.account_id).short_label}: {dest} ({when})"
+                    )
                 return MenuResponse(
                     text=(
-                        "Approved & Scheduled! The 24/7 cloud scheduler will upload your "
-                        "video(s) to TikTok Drafts at:\n" + summary
+                        "Approved & Scheduled! Dispatch status:\n" + "\n".join(summary_lines)
                     ),
                     jobs=updated_jobs,
                 )
@@ -612,6 +806,19 @@ class MenuEngine:
                     ],
                 )
 
+            if sub == "remusic":
+                if len(jobs) == 1:
+                    return self._music_options_for_job(session, jobs[0].job_id)
+                rows = [
+                    [MenuButton(self.accounts_config.get(j.account_id).short_label, f"jobmus:{sid}:{j.job_id}")]
+                    for j in jobs
+                ]
+                rows.append([MenuButton("All accounts in this batch", f"jobmus:{sid}:all")])
+                return MenuResponse(
+                    text="Which account's background music do you want to change and re-render?",
+                    buttons=rows,
+                )
+
             if sub == "resched":
                 if len(jobs) == 1:
                     session.editing_job_id = jobs[0].job_id
@@ -692,7 +899,167 @@ class MenuEngine:
             self.storage.save_session(session)
             return self._review_menu(session, self._load_session_jobs(session))
 
+        if action == "jobmus":
+            target = parts[2]
+            if target != "all" and self.storage.get_job(target) is None:
+                return MenuResponse(text="Job not found.")
+            return self._music_options_for_job(session, target)
+
+        if action == "setmus" and len(parts) >= 4:
+            target, choice = parts[2], parts[3]
+            if choice == "back":
+                session.editing_job_id = None
+                session.state = SessionStep.REVIEW
+                self.storage.save_session(session)
+                return self._review_menu(
+                    session,
+                    self._load_session_jobs(session),
+                    send_previews=False,
+                )
+
+            jobs = self._load_session_jobs(session)
+            target_jobs = (
+                jobs
+                if target == "all"
+                else [j for j in [self.storage.get_job(target)] if j is not None]
+            )
+            if not target_jobs:
+                return MenuResponse(text="Job not found.")
+
+            if choice == "upload":
+                session.editing_job_id = target
+                session.state = SessionStep.AWAITING_JOB_MUSIC_UPLOAD
+                self.storage.save_session(session)
+                return MenuResponse(
+                    text=(
+                        "Send the new audio file (MP3, M4A, WAV, OGG, or Voice) right here.\n"
+                        "It will be saved to your music library and re-rendered with vocal boost "
+                        "& background noise reduction."
+                    ),
+                    buttons=[[MenuButton("Back to Review", f"setmus:{sid}:{target}:back")]],
+                )
+
+            if choice == "none":
+                new_music_path: str | None = None
+                header = "Removed background music (reverted to original audio):"
+            else:
+                track = self.music_library.get_track(choice)
+                if track is None:
+                    return MenuResponse(text="Track not found in library.")
+                new_music_path = str(track.path)
+                header = f"Updated music to '{track.name}' (vocal boost + noise reduction):"
+
+            for j in target_jobs:
+                await self.orchestrator.rerender_job_with_music(
+                    j,
+                    new_music_path,
+                    render=render,
+                )
+
+            session.editing_job_id = None
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(
+                session,
+                self._load_session_jobs(session),
+                send_previews=True,
+                header=header,
+            )
+
         return MenuResponse(text="Unsupported menu action.")
+
+    def _music_options_for_job(self, session: TelegramSession, target_job_id: str) -> MenuResponse:
+        sid = session.session_id
+        if target_job_id == "all":
+            label = "all accounts in this batch"
+        else:
+            job = self.storage.get_job(target_job_id)
+            label = self.accounts_config.get(job.account_id).short_label if job else target_job_id
+        tracks = self.music_library.list_tracks()[:8]
+        rows: list[list[MenuButton]] = [
+            [MenuButton("No Music (Remove Music)", f"setmus:{sid}:{target_job_id}:none")],
+            [MenuButton("Upload New Audio Track", f"setmus:{sid}:{target_job_id}:upload")],
+        ]
+        for track in tracks:
+            rows.append(
+                [MenuButton(f"🎵 {track.name[:36]}", f"setmus:{sid}:{target_job_id}:{track.track_id}")]
+            )
+        rows.append([MenuButton("Back to Review", f"setmus:{sid}:{target_job_id}:back")])
+        return MenuResponse(
+            text=(
+                f"Pick background music for {label} (will re-render video with vocal boost "
+                "& background noise reduction):"
+            ),
+            buttons=rows,
+        )
+
+    async def handle_music_upload(
+        self,
+        *,
+        chat_id: int,
+        track: MusicTrack,
+        render: bool = True,
+    ) -> MenuResponse:
+        """Handle an uploaded audio file during setup, review re-render, or standalone library save."""
+        session = self.storage.get_latest_session_for_chat(chat_id)
+        if session is not None and session.state == SessionStep.AWAITING_MUSIC_UPLOAD:
+            session.selected_music_path = str(track.path)
+            session.state = SessionStep.SELECT_SCHEDULE
+            self.storage.save_session(session)
+            return self._schedule_picker_menu(
+                session,
+                header_note=f"Saved & selected music: {track.name}",
+            )
+
+        if (
+            session is not None
+            and session.state == SessionStep.AWAITING_JOB_MUSIC_UPLOAD
+            and session.editing_job_id
+        ):
+            jobs = self._load_session_jobs(session)
+            target_jobs = (
+                jobs
+                if session.editing_job_id == "all"
+                else [j for j in [self.storage.get_job(session.editing_job_id)] if j is not None]
+            )
+            if not target_jobs:
+                return MenuResponse(text="Job not found.")
+            for j in target_jobs:
+                await self.orchestrator.rerender_job_with_music(
+                    j,
+                    str(track.path),
+                    render=render,
+                )
+            session.editing_job_id = None
+            session.state = SessionStep.REVIEW
+            self.storage.save_session(session)
+            return self._review_menu(
+                session,
+                self._load_session_jobs(session),
+                send_previews=True,
+                header=f"Updated music to '{track.name}' (vocal boost + noise reduction):",
+            )
+
+        return MenuResponse(
+            text=(
+                f"Saved '{track.name}' to your music library! "
+                "It will appear in the Music menu on your next video."
+            )
+        )
+
+    def build_music_library_summary(self) -> str:
+        """Format the saved background music library for the /music Telegram command."""
+        tracks = self.music_library.list_tracks()
+        if not tracks:
+            return (
+                "Saved Music Library is empty.\n\n"
+                "Send any MP3, M4A, WAV, or audio file in chat at any time to save it here."
+            )
+        lines = ["Saved Music Library:\n"]
+        for idx, track in enumerate(tracks, start=1):
+            lines.append(f"{idx}. {track.name} ({track.filename})")
+        lines.append("\nSend another audio file any time to add it to your library.")
+        return "\n".join(lines)
 
     def _theme_options_for_job(self, session: TelegramSession, job: VideoJob) -> MenuResponse:
         sid = session.session_id
@@ -723,6 +1090,16 @@ class MenuEngine:
         session = self.storage.get_latest_session_for_chat(chat_id)
         if session is None:
             return None
+
+        if session.state == SessionStep.AWAITING_FACELESS_TOPIC:
+            topic_text = text.strip()
+            if not topic_text:
+                return MenuResponse(text="Send a topic or short idea for the faceless clip.")
+            session.faceless_topic = topic_text
+            session.faceless_hook_style = "trending_auto"
+            session.state = SessionStep.SELECT_THEME
+            self.storage.save_session(session)
+            return self._theme_picker_menu(session)
 
         if session.state == SessionStep.AWAITING_CUSTOM_TIME:
             try:
@@ -854,21 +1231,41 @@ class MenuEngine:
         session: TelegramSession,
         *,
         render: bool,
+        stagger: bool = True,
     ) -> MenuResponse:
         session.state = SessionStep.PROCESSING
         self.storage.save_session(session)
 
-        jobs = await self.orchestrator.create_and_render_jobs(
-            batch_id=session.session_id,
-            chat_id=session.chat_id,
-            user_id=session.user_id,
-            target_selection=session.target_selection,
-            source_video_path=Path(session.source_video_path),
-            video_duration_sec=session.video_duration_sec,
-            base_scheduled_at=session.scheduled_at_iso,
-            theme_override=session.selected_theme_override,
-            render=render,
-        )
+        if session.session_mode == "faceless":
+            job = await self.orchestrator.create_and_render_faceless_job(
+                batch_id=session.session_id,
+                chat_id=session.chat_id,
+                user_id=session.user_id,
+                account_id=session.target_selection or "face_b",
+                hook_style=session.faceless_hook_style or "trending_auto",
+                topic=session.faceless_topic,
+                base_scheduled_at=session.scheduled_at_iso,
+                theme_override=session.selected_theme_override,
+                music_path=session.selected_music_path,
+                publish_target=session.publish_target,
+                render=render,
+            )
+            jobs = [job]
+        else:
+            jobs = await self.orchestrator.create_and_render_jobs(
+                batch_id=session.session_id,
+                chat_id=session.chat_id,
+                user_id=session.user_id,
+                target_selection=session.target_selection,
+                source_video_path=Path(session.source_video_path),
+                video_duration_sec=session.video_duration_sec,
+                base_scheduled_at=session.scheduled_at_iso,
+                theme_override=session.selected_theme_override,
+                music_path=session.selected_music_path,
+                publish_target=session.publish_target,
+                stagger=stagger,
+                render=render,
+            )
         session.active_job_ids = [j.job_id for j in jobs]
         session.state = SessionStep.REVIEW
         self.storage.save_session(session)

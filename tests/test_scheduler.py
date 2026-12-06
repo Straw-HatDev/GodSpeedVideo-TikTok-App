@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from tiktok_workflow.config import load_accounts_config
-from tiktok_workflow.models import JobStatus, OAuthTokenRecord, VideoJob, utc_now
+from tiktok_workflow.models import JobStatus, OAuthTokenRecord, PublishTarget, VideoJob, utc_now
 from tiktok_workflow.scheduler import DraftScheduler, format_inbox_ready_notification
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import HttpResponse, TikTokClient
@@ -149,6 +149,9 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
                 shared_src = Path(tmp) / "raw_shared.mp4"
                 shared_src.write_bytes(b"rawbytes")
+                music_file = Path(tmp) / "music" / "Midnight_Lofi.mp3"
+                music_file.parent.mkdir(parents=True, exist_ok=True)
+                music_file.write_bytes(b"mp3bytes")
                 rendered_a = Path(tmp) / "rendered_a.mp4"
                 rendered_a.write_bytes(b"a")
                 ass_a = rendered_a.with_suffix(".ass")
@@ -170,6 +173,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                     hashtags=["#storytime"],
                     status=JobStatus.APPROVED,
                     scheduled_at=(now - timedelta(seconds=10)).isoformat(),
+                    music_path=str(music_file),
                 )
                 job_b = VideoJob(
                     job_id="job_b",
@@ -191,7 +195,13 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
                 html_msg = format_inbox_ready_notification(job_a, cfg.get("face_a"))
                 self.assertIn("<code>warm_cinematic</code>", html_msg)
+                self.assertIn("<b>Music:</b> <code>Midnight Lofi</code>", html_msg)
+                self.assertIn("Review your mixed audio", html_msg)
                 self.assertIn("Angle &lt;1&gt; &amp; special_test", html_msg)
+
+                html_msg_no_music = format_inbox_ready_notification(job_b, cfg.get("face_b"))
+                self.assertNotIn("<b>Music:</b>", html_msg_no_music)
+                self.assertIn("Pick your trending sound manually", html_msg_no_music)
 
                 def _ok_seq(pub_id: str) -> list[HttpResponse]:
                     return [
@@ -236,10 +246,11 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(ass_a.exists())
                 self.assertTrue(shared_src.exists())
 
-                # Second upload deletes job_b rendered file AND shared_src
+                # Second upload deletes job_b rendered file AND shared_src, but preserves reusable music file
                 await scheduler.run_once(now=now + timedelta(hours=4))
                 self.assertFalse(rendered_b.exists())
                 self.assertFalse(shared_src.exists())
+                self.assertTrue(music_file.exists())
             finally:
                 storage.close()
 
@@ -302,6 +313,110 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res2[0].retry_count, 2)
                 self.assertEqual(len(alerts), 1)
                 self.assertIn("Failed", alerts[0])
+            finally:
+                storage.close()
+
+    async def test_scheduler_dispatches_direct_post_and_notifies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                now = utc_now()
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="face_b",
+                        open_id="open_b",
+                        access_token="act_pub",
+                        refresh_token="rft_pub",
+                        expires_at=(now + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(now + timedelta(days=30)).isoformat(),
+                        scope="video.upload,video.publish",
+                    )
+                )
+
+                rendered_file = Path(tmp) / "direct_b.mp4"
+                rendered_file.write_bytes(b"mp4bytes")
+                job = VideoJob(
+                    job_id="job_direct_1",
+                    batch_id="b_direct",
+                    chat_id=555,
+                    user_id=666,
+                    account_id="face_b",
+                    source_video_path="raw_d.mp4",
+                    rendered_video_path=str(rendered_file),
+                    theme_id="bold_pop",
+                    edit_plan_json="{}",
+                    caption="Direct post straight to account!",
+                    hashtags=["#fyp"],
+                    status=JobStatus.APPROVED,
+                    scheduled_at=(now - timedelta(seconds=5)).isoformat(),
+                    publish_target=PublishTarget.DIRECT,
+                )
+                storage.save_job(job)
+
+                transport = ScriptedTransport(
+                    [
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"privacy_level_options": ["PUBLIC_TO_EVERYONE"]},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "publish_id": "pub_direct_99",
+                                        "upload_url": "https://upload.example/direct",
+                                    },
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(status_code=201, body=b""),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "PUBLISH_COMPLETE"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                    ]
+                )
+                client = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=transport,
+                    poll_interval_sec=0.01,
+                    oauth_scope="video.upload,video.publish",
+                )
+                notifications: list[tuple[int, str]] = []
+
+                async def notify(chat_id: int, text: str) -> None:
+                    notifications.append((chat_id, text))
+
+                scheduler = DraftScheduler(
+                    storage=storage,
+                    accounts_config=cfg,
+                    tiktok_client=client,
+                    notify_callback=notify,
+                )
+                processed = await scheduler.run_once(now=now)
+                self.assertEqual(len(processed), 1)
+                self.assertEqual(processed[0].status, JobStatus.PUBLISHED)
+                self.assertEqual(processed[0].publish_id, "pub_direct_99")
+                self.assertFalse(rendered_file.exists())
+                self.assertEqual(len(notifications), 1)
+                self.assertIn("Posted Directly to TikTok!", notifications[0][1])
+                self.assertIn("Direct post straight to account!", notifications[0][1])
             finally:
                 storage.close()
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from tiktok_workflow.config import AccountsConfig
-from tiktok_workflow.models import AccountProfile, JobStatus, VideoJob, utc_now
+from tiktok_workflow.models import AccountProfile, JobStatus, PublishTarget, VideoJob, utc_now
+from tiktok_workflow.music import format_track_label
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import TikTokClient
 
@@ -28,15 +30,45 @@ def format_inbox_ready_notification(job: VideoJob, account: AccountProfile) -> s
     safe_theme = html.escape(job.theme_id, quote=False)
     safe_publish_id = html.escape(job.publish_id or "pending", quote=False)
     safe_copy = html.escape(job.full_caption(), quote=False)
+    if job.music_path:
+        safe_music = html.escape(format_track_label(job.music_path), quote=False)
+        music_line = f"<b>Music:</b> <code>{safe_music}</code>\n"
+        sound_step = "2. Review your mixed audio (or swap/layer a trending sound if desired)\n"
+    else:
+        music_line = ""
+        sound_step = "2. Pick your trending sound manually\n"
     return (
         f"<b>Draft Ready in TikTok Inbox!</b>\n\n"
         f"<b>Account:</b> {safe_account}\n"
         f"<b>Theme:</b> <code>{safe_theme}</code>\n"
+        f"{music_line}"
         f"<b>Publish ID:</b> <code>{safe_publish_id}</code>\n\n"
         f"<b>Next in TikTok app:</b>\n"
         f"1. Open your TikTok Inbox notification for this draft\n"
-        f"2. Pick your trending sound manually\n"
+        f"{sound_step}"
         f"3. Tap to copy and paste this caption + hashtags:\n\n"
+        f"<pre><code>{safe_copy}</code></pre>"
+    )
+
+
+def format_direct_published_notification(job: VideoJob, account: AccountProfile) -> str:
+    """Format an HTML Telegram confirmation when a video is published directly to a TikTok account."""
+    safe_account = html.escape(account.display_name, quote=False)
+    safe_theme = html.escape(job.theme_id, quote=False)
+    safe_publish_id = html.escape(job.publish_id or "pending", quote=False)
+    safe_copy = html.escape(job.full_caption(), quote=False)
+    music_line = (
+        f"<b>Music:</b> <code>{html.escape(format_track_label(job.music_path), quote=False)}</code>\n"
+        if job.music_path
+        else ""
+    )
+    return (
+        f"<b>Posted Directly to TikTok!</b>\n\n"
+        f"<b>Account:</b> {safe_account}\n"
+        f"<b>Theme:</b> <code>{safe_theme}</code>\n"
+        f"{music_line}"
+        f"<b>Publish ID:</b> <code>{safe_publish_id}</code>\n\n"
+        f"<b>Caption Posted:</b>\n"
         f"<pre><code>{safe_copy}</code></pre>"
     )
 
@@ -68,6 +100,7 @@ class DraftScheduler:
         max_retries: int = 3,
         learning_engine: LearningEngine | None = None,
         metrics_sync_interval_seconds: int = 21600,
+        preferred_privacy: str = "PUBLIC_TO_EVERYONE",
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
@@ -77,6 +110,7 @@ class DraftScheduler:
         self.max_retries = max(1, int(max_retries))
         self.learning_engine = learning_engine
         self.metrics_sync_interval_seconds = max(60, int(metrics_sync_interval_seconds))
+        self.preferred_privacy = preferred_privacy
         self._last_metrics_sync: datetime | None = None
 
     async def run_once(self, now: datetime | None = None) -> list[VideoJob]:
@@ -90,23 +124,36 @@ class DraftScheduler:
             self.storage.update_job_status(job.job_id, JobStatus.UPLOADING, error_message=None)
 
             try:
-                publish_id = await self.tiktok_client.upload_video_to_inbox(
-                    job.account_id,
-                    Path(job.rendered_video_path),
-                )
+                if job.publish_target == PublishTarget.DIRECT:
+                    publish_id = await self.tiktok_client.upload_video_direct(
+                        job.account_id,
+                        Path(job.rendered_video_path),
+                        title=job.full_caption(),
+                        preferred_privacy=self.preferred_privacy,
+                    )
+                    target_status = JobStatus.PUBLISHED
+                else:
+                    publish_id = await self.tiktok_client.upload_video_to_inbox(
+                        job.account_id,
+                        Path(job.rendered_video_path),
+                    )
+                    target_status = JobStatus.SENT_TO_INBOX
+
                 updated = self.storage.update_job_status(
                     job.job_id,
-                    JobStatus.SENT_TO_INBOX,
+                    target_status,
                     publish_id=publish_id,
                     error_message=None,
                 )
                 if updated is not None:
                     self._cleanup_job_files(updated)
                     processed.append(updated)
-                    await self._safe_notify(
-                        updated.chat_id,
-                        format_inbox_ready_notification(updated, account),
+                    msg = (
+                        format_direct_published_notification(updated, account)
+                        if target_status == JobStatus.PUBLISHED
+                        else format_inbox_ready_notification(updated, account)
                     )
+                    await self._safe_notify(updated.chat_id, msg)
             except Exception as exc:
                 err_text = str(exc)
                 next_retry = job.retry_count + 1
@@ -151,8 +198,12 @@ class DraftScheduler:
                     logger.warning("Failed to delete rendered file %s", path, exc_info=True)
 
         if job.source_video_path and not self.storage.has_active_jobs_for_source(job.source_video_path):
+            src_path = Path(job.source_video_path)
             try:
-                Path(job.source_video_path).unlink(missing_ok=True)
+                if src_path.is_dir():
+                    shutil.rmtree(src_path, ignore_errors=True)
+                else:
+                    src_path.unlink(missing_ok=True)
             except OSError:
                 logger.warning(
                     "Failed to delete source file %s", job.source_video_path, exc_info=True
@@ -188,7 +239,7 @@ class DraftScheduler:
             recent_jobs = [
                 j
                 for j in self.storage.list_recent_jobs(account_id=account_id, limit=25)
-                if j.status == JobStatus.SENT_TO_INBOX
+                if j.status in (JobStatus.SENT_TO_INBOX, JobStatus.PUBLISHED)
             ]
             for vid in videos:
                 title = str(vid.get("title") or "").strip().lower()

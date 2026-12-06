@@ -12,9 +12,16 @@ from typing import TYPE_CHECKING
 from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
 from tiktok_workflow.agents.base_agent import AccountAgent
 from tiktok_workflow.config import AccountsConfig
+from tiktok_workflow.faceless import (
+    FacelessGenerator,
+    FacelessPlan,
+    RuleBasedFacelessGenerator,
+    render_faceless_video,
+)
 from tiktok_workflow.models import (
     EditPlan,
     JobStatus,
+    PublishTarget,
     TextMode,
     VideoJob,
     utc_now,
@@ -58,12 +65,22 @@ class AgentOrchestrator:
         storage: WorkflowStorage | None = None,
         rendered_dir: Path | str = Path("data/rendered"),
         learning_engine: LearningEngine | None = None,
+        faceless_generator: FacelessGenerator | None = None,
+        faceless_dir: Path | str | None = None,
     ) -> None:
         self.accounts_config = accounts_config
         self.ai_provider = ai_provider
         self.storage = storage
         self.rendered_dir = Path(rendered_dir)
         self.learning_engine = learning_engine
+        self.faceless_generator: FacelessGenerator = (
+            faceless_generator or RuleBasedFacelessGenerator()
+        )
+        self.faceless_dir = (
+            Path(faceless_dir)
+            if faceless_dir is not None
+            else self.rendered_dir.parent / "faceless"
+        )
         self.agents: dict[str, AccountAgent] = {
             account_id: AccountAgent(profile=profile, ai_provider=ai_provider)
             for account_id, profile in accounts_config.accounts.items()
@@ -82,6 +99,7 @@ class AgentOrchestrator:
         video_duration_sec: float,
         base_scheduled_at: str | None = None,
         theme_override: str | None = None,
+        stagger: bool = True,
     ) -> list[tuple[EditPlan, str]]:
         """Generate differentiated (EditPlan, scheduled_at_iso) pairs for target accounts."""
         account_ids = resolve_target_accounts(target_selection)
@@ -132,7 +150,7 @@ class AgentOrchestrator:
             )
 
             sched_dt = base_dt
-            if prev_schedule_dt is not None and (sched_dt - prev_schedule_dt) < min_gap:
+            if stagger and prev_schedule_dt is not None and (sched_dt - prev_schedule_dt) < min_gap:
                 sched_dt = prev_schedule_dt + min_gap
 
             sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
@@ -144,9 +162,9 @@ class AgentOrchestrator:
             results.append((plan, sched_iso))
 
         if len(results) >= 2 and not self.accounts_config.get(results[1][0].account_id).creative_mode:
-            pair = self.ensure_differentiated_pair(results[0], results[1])
+            pair = self.ensure_differentiated_pair(results[0], results[1], stagger=stagger)
             results[0], results[1] = pair[0], pair[1]
-            if len(results) >= 3:
+            if len(results) >= 3 and stagger:
                 dt_second = _parse_iso(results[1][1])
                 dt_third = _parse_iso(results[2][1])
                 if (dt_third - dt_second) < min_gap:
@@ -158,6 +176,8 @@ class AgentOrchestrator:
         self,
         first: tuple[EditPlan, str],
         second: tuple[EditPlan, str],
+        *,
+        stagger: bool = True,
     ) -> list[tuple[EditPlan, str]]:
         """Post-validate Face A vs Face B so themes, tags, copy, framing, and times never collide."""
         plan_a, sched_a = first
@@ -204,13 +224,14 @@ class AgentOrchestrator:
             elif prof.text_mode == TextMode.SUBTITLES_ONLY:
                 plan.overlays = []
 
-        # 6. Staggered posting time
-        dt_a = _parse_iso(sched_a)
-        dt_b = _parse_iso(sched_b)
-        min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
-        if abs(dt_b - dt_a) < min_gap:
-            dt_b = dt_a + min_gap
-        sched_b = dt_b.astimezone(timezone.utc).isoformat()
+        # 6. Staggered posting time (when enabled)
+        if stagger:
+            dt_a = _parse_iso(sched_a)
+            dt_b = _parse_iso(sched_b)
+            min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
+            if abs(dt_b - dt_a) < min_gap:
+                dt_b = dt_a + min_gap
+            sched_b = dt_b.astimezone(timezone.utc).isoformat()
 
         return [(plan_a, sched_a), (plan_b, sched_b)]
 
@@ -225,6 +246,9 @@ class AgentOrchestrator:
         video_duration_sec: float,
         base_scheduled_at: str | None = None,
         theme_override: str | None = None,
+        music_path: str | None = None,
+        publish_target: PublishTarget = PublishTarget.DRAFT,
+        stagger: bool = True,
         render: bool = True,
     ) -> list[VideoJob]:
         """Run agents, render per-account MP4 files, and persist awaiting-review VideoJobs."""
@@ -234,12 +258,14 @@ class AgentOrchestrator:
             video_duration_sec=video_duration_sec,
             base_scheduled_at=base_scheduled_at,
             theme_override=theme_override,
+            stagger=stagger,
         )
 
         self.rendered_dir.mkdir(parents=True, exist_ok=True)
         jobs: list[VideoJob] = []
 
         for plan, sched_iso in planned:
+            plan.music_path = music_path
             job_id = uuid.uuid4().hex[:12]
             output_path = self.rendered_dir / f"{batch_id}_{plan.account_id}_{job_id}.mp4"
             profile = self.accounts_config.get(plan.account_id)
@@ -266,12 +292,86 @@ class AgentOrchestrator:
                 hashtags=list(plan.hashtags),
                 status=JobStatus.AWAITING_REVIEW,
                 scheduled_at=sched_iso,
+                music_path=music_path,
+                publish_target=publish_target,
             )
             if self.storage is not None:
                 self.storage.save_job(job)
             jobs.append(job)
 
         return jobs
+
+    async def create_and_render_faceless_job(
+        self,
+        *,
+        batch_id: str,
+        chat_id: int,
+        user_id: int,
+        account_id: str = "face_b",
+        hook_style: str = "trending_auto",
+        topic: str | None = None,
+        base_scheduled_at: str | None = None,
+        theme_override: str | None = None,
+        music_path: str | None = None,
+        publish_target: PublishTarget = PublishTarget.DRAFT,
+        render: bool = True,
+    ) -> VideoJob:
+        """Generate a faceless narrated script, 9:16 visuals, TTS audio, and render MP4."""
+        profile = self.accounts_config.get(account_id)
+        job_id = uuid.uuid4().hex[:12]
+        assets_dir = self.faceless_dir / f"{batch_id}_{job_id}"
+        playbook_ctx = (
+            self.learning_engine.build_prompt_context(account_id)
+            if self.learning_engine is not None
+            else ""
+        )
+        plan = await self.faceless_generator.generate_plan(
+            account=profile,
+            assets_dir=assets_dir,
+            hook_style=hook_style,
+            topic=topic,
+            theme_override=theme_override,
+            playbook_context=playbook_ctx,
+            synthesize_assets=render,
+        )
+        plan.music_path = music_path
+
+        self.rendered_dir.mkdir(parents=True, exist_ok=True)
+        output_path = self.rendered_dir / f"{batch_id}_{account_id}_{job_id}.mp4"
+        if render:
+            await render_faceless_video(
+                plan=plan,
+                output_path=output_path,
+                account_profile=profile,
+            )
+
+        sched_dt = (
+            _parse_iso(base_scheduled_at)
+            if base_scheduled_at
+            else utc_now() + timedelta(minutes=15)
+        )
+        sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
+
+        job = VideoJob(
+            job_id=job_id,
+            batch_id=batch_id,
+            chat_id=chat_id,
+            user_id=user_id,
+            account_id=account_id,
+            source_video_path=str(assets_dir),
+            rendered_video_path=str(output_path),
+            theme_id=plan.theme_id,
+            edit_plan_json=json.dumps(plan.to_dict()),
+            caption=plan.caption,
+            hashtags=list(plan.hashtags),
+            status=JobStatus.AWAITING_REVIEW,
+            scheduled_at=sched_iso,
+            music_path=music_path,
+            publish_target=publish_target,
+        )
+        if self.storage is not None:
+            self.storage.save_job(job)
+        return job
 
     async def rerender_job_with_theme(
         self,
@@ -281,21 +381,78 @@ class AgentOrchestrator:
         render: bool = True,
     ) -> VideoJob:
         """Apply a different visual theme to an existing job and re-render its video."""
-        plan = EditPlan.from_dict(json.loads(job.edit_plan_json))
-        plan.theme_id = new_theme_id
+        payload = json.loads(job.edit_plan_json)
         profile = self.accounts_config.get(job.account_id)
-
         output_path = Path(job.rendered_video_path)
-        if render:
-            await render_video(
-                source_path=Path(job.source_video_path),
-                output_path=output_path,
-                edit_plan=plan,
-                account_profile=profile,
-            )
 
-        job.theme_id = new_theme_id
-        job.edit_plan_json = json.dumps(plan.to_dict())
+        if payload.get("mode") == "faceless":
+            plan = FacelessPlan.from_dict(payload)
+            plan.theme_id = new_theme_id
+            if plan.music_path is None and job.music_path:
+                plan.music_path = job.music_path
+            if render:
+                await render_faceless_video(
+                    plan=plan,
+                    output_path=output_path,
+                    account_profile=profile,
+                )
+            job.theme_id = new_theme_id
+            job.edit_plan_json = json.dumps(plan.to_dict())
+        else:
+            plan_edit = EditPlan.from_dict(payload)
+            plan_edit.theme_id = new_theme_id
+            if plan_edit.music_path is None and job.music_path:
+                plan_edit.music_path = job.music_path
+            if render:
+                await render_video(
+                    source_path=Path(job.source_video_path),
+                    output_path=output_path,
+                    edit_plan=plan_edit,
+                    account_profile=profile,
+                )
+            job.theme_id = new_theme_id
+            job.edit_plan_json = json.dumps(plan_edit.to_dict())
+
+        if self.storage is not None:
+            self.storage.save_job(job)
+        return job
+
+    async def rerender_job_with_music(
+        self,
+        job: VideoJob,
+        new_music_path: str | None,
+        *,
+        render: bool = True,
+    ) -> VideoJob:
+        """Apply or remove background music on an existing job and re-render its video."""
+        payload = json.loads(job.edit_plan_json)
+        profile = self.accounts_config.get(job.account_id)
+        output_path = Path(job.rendered_video_path)
+
+        if payload.get("mode") == "faceless":
+            plan = FacelessPlan.from_dict(payload)
+            plan.music_path = new_music_path
+            if render:
+                await render_faceless_video(
+                    plan=plan,
+                    output_path=output_path,
+                    account_profile=profile,
+                )
+            job.music_path = new_music_path
+            job.edit_plan_json = json.dumps(plan.to_dict())
+        else:
+            plan_edit = EditPlan.from_dict(payload)
+            plan_edit.music_path = new_music_path
+            if render:
+                await render_video(
+                    source_path=Path(job.source_video_path),
+                    output_path=output_path,
+                    edit_plan=plan_edit,
+                    account_profile=profile,
+                )
+            job.music_path = new_music_path
+            job.edit_plan_json = json.dumps(plan_edit.to_dict())
+
         if self.storage is not None:
             self.storage.save_job(job)
         return job

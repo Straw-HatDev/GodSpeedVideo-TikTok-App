@@ -36,14 +36,22 @@ class TextMode(str, Enum):
 
 
 class JobStatus(str, Enum):
-    """Lifecycle states of a scheduled TikTok draft job."""
+    """Lifecycle states of a scheduled TikTok draft or direct-post job."""
 
     AWAITING_REVIEW = "awaiting_review"
     APPROVED = "approved"
     UPLOADING = "uploading"
     SENT_TO_INBOX = "sent_to_inbox"
+    PUBLISHED = "published"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class PublishTarget(str, Enum):
+    """Destination on TikTok when a job is dispatched."""
+
+    DRAFT = "draft"
+    DIRECT = "direct"
 
 
 class SessionStep(str, Enum):
@@ -51,6 +59,10 @@ class SessionStep(str, Enum):
 
     SELECT_ACCOUNT = "select_account"
     SELECT_THEME = "select_theme"
+    SELECT_FACELESS_STYLE = "select_faceless_style"
+    AWAITING_FACELESS_TOPIC = "awaiting_faceless_topic"
+    SELECT_MUSIC = "select_music"
+    AWAITING_MUSIC_UPLOAD = "awaiting_music_upload"
     SELECT_SCHEDULE = "select_schedule"
     AWAITING_CUSTOM_TIME = "awaiting_custom_time"
     PROCESSING = "processing"
@@ -60,6 +72,7 @@ class SessionStep(str, Enum):
     AWAITING_RESCHEDULE_TIME = "awaiting_reschedule_time"
     SELECT_RETHEME_JOB = "select_retheme_job"
     SELECT_NEW_THEME = "select_new_theme"
+    AWAITING_JOB_MUSIC_UPLOAD = "awaiting_job_music_upload"
     AWAITING_FEEDBACK_NOTE = "awaiting_feedback_note"
     AWAITING_PERF_INPUT = "awaiting_perf_input"
     COMPLETED = "completed"
@@ -85,6 +98,7 @@ class AccountProfile:
     framing_bias: str = "center_medium"
     keep_original_voice: bool = True
     creative_mode: bool = False
+    faceless_mode: bool = False
     ai_model: str | None = None
 
     @classmethod
@@ -107,6 +121,7 @@ class AccountProfile:
             framing_bias=str(data.get("framing_bias", "center_medium")),
             keep_original_voice=bool(data.get("keep_original_voice", True)),
             creative_mode=bool(data.get("creative_mode", False)),
+            faceless_mode=bool(data.get("faceless_mode", False)),
             ai_model=str(raw_model).strip() if raw_model else None,
         )
 
@@ -199,6 +214,7 @@ class EditPlan:
     hashtags: list[str] = field(default_factory=list)
     edit_notes: str = ""
     recommended_post_time: str | None = None
+    music_path: str | None = None
 
     def full_caption(self) -> str:
         tags = " ".join(self.hashtags).strip()
@@ -217,6 +233,7 @@ class EditPlan:
             "hashtags": list(self.hashtags),
             "edit_notes": self.edit_notes,
             "recommended_post_time": self.recommended_post_time,
+            "music_path": self.music_path,
         }
 
     @classmethod
@@ -231,6 +248,7 @@ class EditPlan:
             hashtags=[str(h) for h in data.get("hashtags", [])],
             edit_notes=str(data.get("edit_notes", "")),
             recommended_post_time=data.get("recommended_post_time"),
+            music_path=data.get("music_path"),
         )
 
 
@@ -268,6 +286,8 @@ class VideoJob:
     publish_id: str | None = None
     error_message: str | None = None
     retry_count: int = 0
+    music_path: str | None = None
+    publish_target: PublishTarget = PublishTarget.DRAFT
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -289,10 +309,15 @@ class TelegramSession:
     video_duration_sec: float = 30.0
     target_selection: str = ""
     selected_theme_override: str | None = None
+    selected_music_path: str | None = None
     scheduled_at_iso: str | None = None
+    publish_target: PublishTarget = PublishTarget.DRAFT
     state: SessionStep = SessionStep.SELECT_ACCOUNT
     active_job_ids: list[str] = field(default_factory=list)
     editing_job_id: str | None = None
+    session_mode: str = "video_edit"
+    faceless_topic: str | None = None
+    faceless_hook_style: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 

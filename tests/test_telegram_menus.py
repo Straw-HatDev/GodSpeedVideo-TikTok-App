@@ -9,7 +9,8 @@ from pathlib import Path
 
 from tiktok_workflow.agents import AgentOrchestrator, RuleBasedAIProvider
 from tiktok_workflow.config import load_accounts_config
-from tiktok_workflow.models import JobStatus, SessionStep, resolve_timezone
+from tiktok_workflow.models import EditPlan, JobStatus, PublishTarget, SessionStep, resolve_timezone
+from tiktok_workflow.music import MusicLibrary
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_menus import (
     MenuEngine,
@@ -28,6 +29,16 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
         tz = resolve_timezone("UTC")
 
         self.assertEqual(parse_schedule_choice("now", now_utc=fixed_now, tz=tz), fixed_now)
+        self.assertEqual(parse_schedule_choice("draft", now_utc=fixed_now, tz=tz), fixed_now)
+        self.assertEqual(parse_schedule_choice("direct", now_utc=fixed_now, tz=tz), fixed_now)
+        self.assertEqual(
+            parse_schedule_choice("direct_4h", now_utc=fixed_now, tz=tz),
+            datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parse_schedule_choice("direct_8h", now_utc=fixed_now, tz=tz),
+            datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc),
+        )
         self.assertEqual(
             parse_schedule_choice("1h", now_utc=fixed_now, tz=tz),
             datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc),
@@ -94,22 +105,41 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 menu2 = await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
                 self.assertIn("SimulaCode & StrawHat-dev", menu2.text)
 
-                # Step 3: Pick AI Auto-Pick Theme
-                menu3 = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
-                self.assertIn("When should this be uploaded", menu3.text)
+                # Step 3: Pick AI Auto-Pick Theme -> opens Music section
+                menu_music = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                self.assertIn("Background Music", menu_music.text)
+                for row in menu_music.buttons:
+                    for btn in row:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
-                # Step 4: Pick Custom Date/Time, then enter time
-                menu4 = await engine.handle_callback(f"sched:{session.session_id}:custom", render=False)
-                self.assertIn("Reply with your desired date", menu4.text)
+                # Step 3b: Choose No Music -> opens 4-option Drafts / Direct Post menu
+                menu3 = await engine.handle_callback(f"mus:{session.session_id}:none", render=False)
+                self.assertIn("Where and when should this be posted?", menu3.text)
+                sched_cbs = [btn.callback_data for row in menu3.buttons for btn in row]
+                self.assertEqual(
+                    sched_cbs,
+                    [
+                        f"sched:{session.session_id}:draft",
+                        f"sched:{session.session_id}:direct",
+                        f"sched:{session.session_id}:direct_4h",
+                        f"sched:{session.session_id}:direct_8h",
+                    ],
+                )
 
-                review = await engine.handle_text_input(
-                    chat_id=10,
-                    text="2026-12-06 15:00",
+                # Step 4: Pick Post to Account in 4h
+                fixed_now = datetime(2026, 12, 6, 11, 0, tzinfo=timezone.utc)
+                review = await engine.handle_callback(
+                    f"sched:{session.session_id}:direct_4h",
                     render=False,
+                    now_utc=fixed_now,
                 )
                 self.assertIsNotNone(review)
                 self.assertTrue(review.should_send_previews)
                 self.assertEqual(len(review.jobs), 2)
+                for j in review.jobs:
+                    self.assertEqual(j.publish_target, PublishTarget.DIRECT)
+                    self.assertEqual(j.scheduled_at, "2026-12-06T15:00:00+00:00")
+                self.assertIn("Direct Post to Account", review.text)
 
                 # Verify callback lengths on all review buttons
                 for row in review.buttons:
@@ -179,20 +209,254 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 theme_menu = await engine.handle_callback(f"acct:{session.session_id}:all_accounts", render=False)
                 self.assertIn("All 3 Accounts", theme_menu.text)
 
-                sched_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
-                self.assertIn("All 3 accounts stagger +3h apart", sched_menu.text)
+                music_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                self.assertIn("Background Music", music_menu.text)
 
+                sched_menu = await engine.handle_callback(f"mus:{session.session_id}:none", render=False)
+                self.assertIn("Where and when should this be posted?", sched_menu.text)
+
+                fixed_now = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
                 review = await engine.handle_callback(
-                    f"sched:{session.session_id}:auto",
+                    f"sched:{session.session_id}:direct",
                     render=False,
-                    now_utc=datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc),
+                    now_utc=fixed_now,
                 )
                 self.assertEqual([j.account_id for j in review.jobs], ["face_a", "account_c", "face_b"])
+                # Immediate direct post runs straight away across all 3 accounts (no 3h stagger)
+                for j in review.jobs:
+                    self.assertEqual(j.publish_target, PublishTarget.DIRECT)
+                    self.assertEqual(j.scheduled_at, fixed_now.isoformat())
 
                 final_res = await engine.handle_callback(f"rev:{session.session_id}:approve", render=False)
                 self.assertEqual(len(final_res.jobs), 3)
                 for j in final_res.jobs:
                     self.assertEqual(j.status, JobStatus.APPROVED)
+
+                # Verify Send to Drafts Now and Post in 8h on separate sessions
+                sess_draft, _ = engine.start_video_session(
+                    chat_id=99,
+                    user_id=77,
+                    source_video_path=Path(tmp) / "phone2.mp4",
+                    video_duration_sec=18.0,
+                )
+                await engine.handle_callback(f"acct:{sess_draft.session_id}:both_faces", render=False)
+                await engine.handle_callback(f"theme:{sess_draft.session_id}:auto", render=False)
+                await engine.handle_callback(f"mus:{sess_draft.session_id}:none", render=False)
+                draft_review = await engine.handle_callback(
+                    f"sched:{sess_draft.session_id}:draft",
+                    render=False,
+                    now_utc=fixed_now,
+                )
+                for j in draft_review.jobs:
+                    self.assertEqual(j.publish_target, PublishTarget.DRAFT)
+                    self.assertEqual(j.scheduled_at, fixed_now.isoformat())
+
+                sess_8h, _ = engine.start_video_session(
+                    chat_id=99,
+                    user_id=77,
+                    source_video_path=Path(tmp) / "phone3.mp4",
+                    video_duration_sec=18.0,
+                )
+                await engine.handle_callback(f"acct:{sess_8h.session_id}:face_a", render=False)
+                await engine.handle_callback(f"theme:{sess_8h.session_id}:auto", render=False)
+                await engine.handle_callback(f"mus:{sess_8h.session_id}:none", render=False)
+                review_8h = await engine.handle_callback(
+                    f"sched:{sess_8h.session_id}:direct_8h",
+                    render=False,
+                    now_utc=fixed_now,
+                )
+                self.assertEqual(review_8h.jobs[0].publish_target, PublishTarget.DIRECT)
+                self.assertEqual(
+                    review_8h.jobs[0].scheduled_at,
+                    datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc).isoformat(),
+                )
+            finally:
+                storage.close()
+
+    async def test_music_library_setup_upload_and_review_rerender(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = WorkflowStorage(tmp_path / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                music_lib = MusicLibrary(tmp_path / "music")
+                music_lib.ensure_dir()
+
+                # Very long filename > 80 chars should still produce <= 64-byte callback_data
+                long_name = "this_is_a_very_long_ambient_lofi_background_track_name_for_tiktok_videos_1234567890.mp3"
+                long_track_path = tmp_path / "music" / long_name
+                long_track_path.write_bytes(b"fake-mp3")
+                long_track = music_lib.track_from_path(long_track_path)
+
+                orchestrator = AgentOrchestrator(
+                    accounts_config=cfg,
+                    ai_provider=RuleBasedAIProvider(),
+                    storage=storage,
+                    rendered_dir=tmp_path / "rendered",
+                )
+                engine = MenuEngine(
+                    storage=storage,
+                    accounts_config=cfg,
+                    orchestrator=orchestrator,
+                    timezone_name="UTC",
+                    music_library=music_lib,
+                )
+
+                # Standalone audio upload outside a session
+                standalone_path = music_lib.allocate_upload_path(
+                    original_filename="Chill Beat.mp3",
+                    title="Chill Beat",
+                    mime_type="audio/mpeg",
+                )
+                standalone_path.write_bytes(b"fake-mp3-2")
+                standalone_track = music_lib.track_from_path(standalone_path)
+                standalone_resp = await engine.handle_music_upload(
+                    chat_id=50,
+                    track=standalone_track,
+                    render=False,
+                )
+                self.assertIn("Saved 'Chill Beat' to your music library", standalone_resp.text)
+                self.assertIn("Chill Beat", engine.build_music_library_summary())
+
+                # Start a video session and pick the saved long track
+                session, _ = engine.start_video_session(
+                    chat_id=50,
+                    user_id=60,
+                    source_video_path=tmp_path / "clip.mp4",
+                    video_duration_sec=18.0,
+                )
+                await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
+                music_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                for row in music_menu.buttons:
+                    for btn in row:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+                sched_menu = await engine.handle_callback(
+                    f"mus:{session.session_id}:{long_track.track_id}",
+                    render=False,
+                )
+                self.assertIn(long_track.name, sched_menu.text)
+
+                review = await engine.handle_callback(
+                    f"sched:{session.session_id}:now",
+                    render=False,
+                )
+                self.assertEqual(len(review.jobs), 2)
+                self.assertIn(f"Music: {long_track.name}", review.text)
+                for j in review.jobs:
+                    self.assertEqual(j.music_path, str(long_track_path))
+                    plan = EditPlan.from_dict(json.loads(j.edit_plan_json))
+                    self.assertEqual(plan.music_path, str(long_track_path))
+
+                # Review -> Change Music & Re-render -> pick account picker -> Back
+                remusic_picker = await engine.handle_callback(f"rev:{session.session_id}:remusic", render=False)
+                remusic_cbs = [b.callback_data for r in remusic_picker.buttons for b in r]
+                self.assertIn(f"jobmus:{session.session_id}:all", remusic_cbs)
+
+                job_a = review.jobs[0]
+                opts_a = await engine.handle_callback(
+                    f"jobmus:{session.session_id}:{job_a.job_id}",
+                    render=False,
+                )
+                for row in opts_a.buttons:
+                    for btn in row:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+                back_resp = await engine.handle_callback(
+                    f"setmus:{session.session_id}:{job_a.job_id}:back",
+                    render=False,
+                )
+                self.assertFalse(back_resp.should_send_previews)
+
+                # Switch all accounts to Chill Beat via review
+                await engine.handle_callback(
+                    f"setmus:{session.session_id}:all:{standalone_track.track_id}",
+                    render=False,
+                )
+                for j in review.jobs:
+                    reloaded = storage.get_job(j.job_id)
+                    assert reloaded is not None
+                    self.assertEqual(reloaded.music_path, str(standalone_path))
+
+                # Upload a new track from Review -> Change Music for job_a
+                upload_prompt = await engine.handle_callback(
+                    f"setmus:{session.session_id}:{job_a.job_id}:upload",
+                    render=False,
+                )
+                self.assertIn("Send the new audio file", upload_prompt.text)
+                new_upload_path = music_lib.allocate_upload_path(original_filename="Fresh_Drop.wav")
+                new_upload_path.write_bytes(b"wavbytes")
+                new_track = music_lib.track_from_path(new_upload_path)
+                updated_review = await engine.handle_music_upload(
+                    chat_id=50,
+                    track=new_track,
+                    render=False,
+                )
+                self.assertTrue(updated_review.should_send_previews)
+                self.assertEqual(storage.get_job(job_a.job_id).music_path, str(new_upload_path))
+                self.assertEqual(storage.get_job(review.jobs[1].job_id).music_path, str(standalone_path))
+
+                # Remove music from job_a
+                await engine.handle_callback(
+                    f"setmus:{session.session_id}:{job_a.job_id}:none",
+                    render=False,
+                )
+                self.assertIsNone(storage.get_job(job_a.job_id).music_path)
+                cleared_plan = EditPlan.from_dict(json.loads(storage.get_job(job_a.job_id).edit_plan_json))
+                self.assertIsNone(cleared_plan.music_path)
+            finally:
+                storage.close()
+
+    async def test_music_upload_during_setup_transitions_to_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = WorkflowStorage(tmp_path / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                music_lib = MusicLibrary(tmp_path / "music")
+                orchestrator = AgentOrchestrator(
+                    accounts_config=cfg,
+                    ai_provider=RuleBasedAIProvider(),
+                    storage=storage,
+                    rendered_dir=tmp_path / "rendered",
+                )
+                engine = MenuEngine(
+                    storage=storage,
+                    accounts_config=cfg,
+                    orchestrator=orchestrator,
+                    timezone_name="UTC",
+                    music_library=music_lib,
+                )
+                session, _ = engine.start_video_session(
+                    chat_id=77,
+                    user_id=88,
+                    source_video_path=tmp_path / "clip.mp4",
+                    video_duration_sec=16.0,
+                )
+                await engine.handle_callback(f"acct:{session.session_id}:face_a", render=False)
+                await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                prompt = await engine.handle_callback(f"mus:{session.session_id}:upload", render=False)
+                self.assertIn("Send an audio file", prompt.text)
+
+                uploaded_path = music_lib.allocate_upload_path(
+                    original_filename="voice_note.ogg",
+                    mime_type="audio/ogg",
+                )
+                uploaded_path.write_bytes(b"oggbytes")
+                track = music_lib.track_from_path(uploaded_path)
+                sched_resp = await engine.handle_music_upload(
+                    chat_id=77,
+                    track=track,
+                    render=False,
+                )
+                self.assertIn("Saved & selected music", sched_resp.text)
+                self.assertIn("Where and when should this be posted?", sched_resp.text)
+                reloaded_sess = storage.get_session(session.session_id)
+                assert reloaded_sess is not None
+                self.assertEqual(reloaded_sess.state, SessionStep.SELECT_SCHEDULE)
+                self.assertEqual(reloaded_sess.selected_music_path, str(uploaded_path))
             finally:
                 storage.close()
 

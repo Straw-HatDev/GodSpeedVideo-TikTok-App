@@ -44,6 +44,7 @@
       "content_type": "creative_unrestricted",
       "text_mode": "overlays_and_subtitles",
       "creative_mode": true,
+      "faceless_mode": true,
       "ai_model": "gemini-3.5-flash",
       "persona": "Unrestricted, visionary TikTok creative director with total artistic freedom to transform raw footage into scroll-stopping, high-retention edits using cold-open hooks, rhythm cuts, speed ramps, visual effects, pattern interrupts, kinetic titles, and unforgettable storytelling.",
       "tone": "wildly creative, bold, unpredictable, cinematic, high-retention, scroll-stopping",

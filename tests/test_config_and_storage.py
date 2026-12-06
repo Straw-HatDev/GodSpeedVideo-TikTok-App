@@ -12,6 +12,7 @@ from tiktok_workflow.config import load_accounts_config
 from tiktok_workflow.models import (
     JobStatus,
     OAuthTokenRecord,
+    PublishTarget,
     SessionStep,
     TelegramSession,
     TextMode,
@@ -207,6 +208,96 @@ class ConfigAndStorageTests(unittest.TestCase):
 
                 storage.update_job_status("job_up", JobStatus.SENT_TO_INBOX)
                 self.assertFalse(storage.has_active_jobs_for_source(shared_src))
+            finally:
+                storage.close()
+
+    def test_sqlite_migration_adds_music_columns_and_roundtrips(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            # Simulate pre-music SQLite schema without music_path / selected_music_path
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE video_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    account_id TEXT NOT NULL,
+                    source_video_path TEXT NOT NULL,
+                    rendered_video_path TEXT NOT NULL,
+                    theme_id TEXT NOT NULL,
+                    edit_plan_json TEXT NOT NULL,
+                    caption TEXT NOT NULL,
+                    hashtags_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    scheduled_at TEXT NOT NULL,
+                    publish_id TEXT,
+                    error_message TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE telegram_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    source_video_path TEXT NOT NULL,
+                    video_duration_sec REAL NOT NULL,
+                    target_selection TEXT NOT NULL,
+                    selected_theme_override TEXT,
+                    scheduled_at_iso TEXT,
+                    state TEXT NOT NULL,
+                    active_job_ids_json TEXT NOT NULL,
+                    editing_job_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.close()
+
+            storage = WorkflowStorage(db_path)
+            try:
+                sess = TelegramSession(
+                    session_id="sess_mig",
+                    chat_id=10,
+                    user_id=20,
+                    source_video_path="/tmp/in.mp4",
+                    selected_music_path="/tmp/music/lofi.mp3",
+                    state=SessionStep.SELECT_MUSIC,
+                )
+                storage.save_session(sess)
+                loaded_sess = storage.get_session("sess_mig")
+                self.assertIsNotNone(loaded_sess)
+                assert loaded_sess is not None
+                self.assertEqual(loaded_sess.selected_music_path, "/tmp/music/lofi.mp3")
+
+                job = VideoJob(
+                    job_id="job_mig",
+                    batch_id="sess_mig",
+                    chat_id=10,
+                    user_id=20,
+                    account_id="face_a",
+                    source_video_path="/tmp/in.mp4",
+                    rendered_video_path="/tmp/out.mp4",
+                    theme_id="warm_cinematic",
+                    edit_plan_json="{}",
+                    caption="Migrated",
+                    hashtags=["#storytime"],
+                    status=JobStatus.AWAITING_REVIEW,
+                    scheduled_at=utc_now().isoformat(),
+                    music_path="/tmp/music/lofi.mp3",
+                    publish_target=PublishTarget.DIRECT,
+                )
+                storage.save_job(job)
+                loaded_job = storage.get_job("job_mig")
+                self.assertIsNotNone(loaded_job)
+                assert loaded_job is not None
+                self.assertEqual(loaded_job.music_path, "/tmp/music/lofi.mp3")
+                self.assertEqual(loaded_job.publish_target, PublishTarget.DIRECT)
             finally:
                 storage.close()
 

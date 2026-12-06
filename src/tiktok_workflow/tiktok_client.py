@@ -16,6 +16,8 @@ from tiktok_workflow.storage import WorkflowStorage
 TIKTOK_AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 TIKTOK_INBOX_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
+TIKTOK_CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/"
+TIKTOK_DIRECT_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/"
 TIKTOK_STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 TIKTOK_VIDEO_LIST_URL = (
     "https://open.tiktokapis.com/v2/video/list/"
@@ -122,6 +124,19 @@ def _parse_iso(ts: str) -> Any:
 
     dt = datetime.fromisoformat(ts)
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _select_privacy_level(options: list[str], preferred: str) -> str:
+    """Pick the requested privacy level when allowed by creator_info, else fall back cleanly."""
+    clean = [str(opt).strip() for opt in options if str(opt).strip()]
+    if not clean:
+        return "SELF_ONLY"
+    if preferred in clean:
+        return preferred
+    for fallback in ("PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"):
+        if fallback in clean:
+            return fallback
+    return clean[0]
 
 
 class TikTokClient:
@@ -238,6 +253,52 @@ class TikTokClient:
             record = await self.refresh_access_token(account_id)
         return record.access_token
 
+    async def _upload_chunks_to_url(
+        self,
+        upload_url: str,
+        video_path: Path,
+        video_size: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        """Stream MP4 byte chunks directly via PUT with exact Content-Range headers."""
+        with video_path.open("rb") as fh:
+            for start, end in ranges:
+                fh.seek(start)
+                chunk_bytes = fh.read(end - start + 1)
+                put_resp = await self.transport.request(
+                    "PUT",
+                    upload_url,
+                    headers={
+                        "Content-Type": "video/mp4",
+                        "Content-Range": f"bytes {start}-{end}/{video_size}",
+                        "Content-Length": str(len(chunk_bytes)),
+                    },
+                    content=chunk_bytes,
+                )
+                if put_resp.status_code not in (200, 201, 204, 206):
+                    raise TikTokAPIError(
+                        f"TikTok chunk PUT failed ({put_resp.status_code}): {put_resp.text}"
+                    )
+
+    async def query_creator_info(self, access_token: str) -> dict[str, Any]:
+        """Query the TikTok creator's Direct Post privacy options and interaction settings."""
+        resp = await self.transport.request(
+            "POST",
+            TIKTOK_CREATOR_INFO_URL,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json_body={},
+        )
+        payload = resp.json()
+        err = payload.get("error", {})
+        if resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+            raise TikTokAPIError(
+                f"TikTok creator_info query failed ({resp.status_code}): {err or resp.text}"
+            )
+        return dict(payload.get("data", {}))
+
     async def upload_video_to_inbox(self, account_id: str, video_path: Path) -> str:
         """Upload a rendered MP4 to the account's TikTok Inbox drafts and return publish_id."""
         if not video_path.exists():
@@ -276,27 +337,77 @@ class TikTokClient:
         publish_id = str(data_block["publish_id"])
         upload_url = str(data_block["upload_url"])
 
-        # Stream chunk bytes directly via PUT with exact Content-Range headers.
-        with video_path.open("rb") as fh:
-            for start, end in ranges:
-                fh.seek(start)
-                chunk_bytes = fh.read(end - start + 1)
-                put_resp = await self.transport.request(
-                    "PUT",
-                    upload_url,
-                    headers={
-                        "Content-Type": "video/mp4",
-                        "Content-Range": f"bytes {start}-{end}/{video_size}",
-                        "Content-Length": str(len(chunk_bytes)),
-                    },
-                    content=chunk_bytes,
-                )
-                if put_resp.status_code not in (200, 201, 204, 206):
-                    raise TikTokAPIError(
-                        f"TikTok chunk PUT failed ({put_resp.status_code}): {put_resp.text}"
-                    )
-
+        await self._upload_chunks_to_url(upload_url, video_path, video_size, ranges)
         await self.wait_until_inbox_ready(access_token, publish_id)
+        return publish_id
+
+    async def upload_video_direct(
+        self,
+        account_id: str,
+        video_path: Path,
+        *,
+        title: str = "",
+        preferred_privacy: str = "PUBLIC_TO_EVERYONE",
+    ) -> str:
+        """Publish a rendered MP4 directly to the account via TikTok Direct Post API (video.publish)."""
+        if not video_path.exists():
+            raise FileNotFoundError(f"Rendered video missing: {video_path}")
+
+        access_token = await self.ensure_valid_access_token(account_id)
+        record = self.storage.get_oauth_token(account_id)
+        if record is not None and "video.publish" not in record.scope:
+            raise TikTokAuthError(
+                f"Account {account_id!r} lacks 'video.publish' scope for Direct Post. "
+                f"Re-authorize via /auth/tiktok/start/{account_id}."
+            )
+
+        creator_info = await self.query_creator_info(access_token)
+        privacy_level = _select_privacy_level(
+            list(creator_info.get("privacy_level_options", [])),
+            preferred_privacy,
+        )
+
+        video_size = video_path.stat().st_size
+        chunk_size, total_chunk_count, ranges = compute_upload_chunks(video_size)
+
+        init_payload = {
+            "post_info": {
+                "title": title.strip()[:2200],
+                "privacy_level": privacy_level,
+                "disable_comment": bool(creator_info.get("comment_disabled", False)),
+                "disable_duet": bool(creator_info.get("duet_disabled", False)),
+                "disable_stitch": bool(creator_info.get("stitch_disabled", False)),
+                "video_cover_timestamp_ms": 1000,
+            },
+            "source_info": {
+                "source": "FILE_UPLOAD",
+                "video_size": video_size,
+                "chunk_size": chunk_size,
+                "total_chunk_count": total_chunk_count,
+            },
+        }
+        init_resp = await self.transport.request(
+            "POST",
+            TIKTOK_DIRECT_INIT_URL,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json_body=init_payload,
+        )
+        init_data = init_resp.json()
+        err = init_data.get("error", {})
+        if init_resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+            raise TikTokAPIError(
+                f"TikTok Direct Post init failed ({init_resp.status_code}): {err or init_resp.text}"
+            )
+
+        data_block = init_data.get("data", {})
+        publish_id = str(data_block["publish_id"])
+        upload_url = str(data_block["upload_url"])
+
+        await self._upload_chunks_to_url(upload_url, video_path, video_size, ranges)
+        await self.wait_until_publish_ready(access_token, publish_id)
         return publish_id
 
     async def fetch_publish_status(self, access_token: str, publish_id: str) -> dict[str, Any]:
@@ -319,7 +430,7 @@ class TikTokClient:
         return payload.get("data", {})
 
     async def wait_until_inbox_ready(self, access_token: str, publish_id: str) -> dict[str, Any]:
-        """Poll publish status until TikTok finishes sending the draft to the user's inbox."""
+        """Poll publish status until TikTok finishes processing the Inbox draft or direct post."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.poll_timeout_sec
         while True:
@@ -329,10 +440,14 @@ class TikTokClient:
                 return status_data
             if status == "FAILED":
                 reason = status_data.get("fail_reason") or "Unknown TikTok processing failure"
-                raise TikTokAPIError(f"TikTok draft processing failed ({publish_id}): {reason}")
+                raise TikTokAPIError(f"TikTok publish processing failed ({publish_id}): {reason}")
             if loop.time() >= deadline:
-                raise TimeoutError(f"Timed out waiting for TikTok draft {publish_id} (last={status})")
+                raise TimeoutError(f"Timed out waiting for TikTok publish {publish_id} (last={status})")
             await asyncio.sleep(self.poll_interval_sec)
+
+    async def wait_until_publish_ready(self, access_token: str, publish_id: str) -> dict[str, Any]:
+        """Alias for wait_until_inbox_ready supporting Direct Post completion statuses."""
+        return await self.wait_until_inbox_ready(access_token, publish_id)
 
     async def fetch_user_videos(self, account_id: str, max_count: int = 20) -> list[dict[str, Any]]:
         """Fetch public video stats via Display API (returns [] if video.list scope isn't granted)."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import subprocess
 from pathlib import Path
@@ -12,6 +13,8 @@ from weakref import WeakKeyDictionary
 from tiktok_workflow.models import AccountProfile, EditPlan, TextMode, VideoSegment
 from tiktok_workflow.subtitles import generate_ass_subtitles, remap_cues_to_segments
 from tiktok_workflow.themes import ThemePreset, get_theme
+
+logger = logging.getLogger(__name__)
 
 _RENDER_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
@@ -103,6 +106,55 @@ def _segment_audio_filter(
     return f"[{input_idx}:a]{','.join(stages)}[a{index}]"
 
 
+def append_audio_mix_filters(
+    filter_parts: list[str],
+    *,
+    has_audio: bool,
+    music_path: str | Path | None,
+    music_input_idx: int,
+    total_out_sec: float,
+) -> None:
+    """Append FFmpeg audio mixing filters (vocal boost + noise muffle + ducked music or raw voice)."""
+    fade_dur = min(1.0, total_out_sec * 0.2)
+    fade_start = max(0.0, total_out_sec - fade_dur)
+    music_trim_sec = total_out_sec + 0.5
+    has_music = music_path is not None
+
+    if has_music and has_audio:
+        # Highlight vocals while muffling background noise, then duck music underneath.
+        filter_parts.append(
+            "[a_cat]highpass=f=90,lowpass=f=12000,afftdn=nf=-25:tn=1,"
+            "equalizer=f=300:t=q:w=1.0:g=-2,equalizer=f=3000:t=q:w=1.2:g=3.5,"
+            "acompressor=threshold=-20dB:ratio=3:attack=8:release=120:makeup=2,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11,asplit=2[voice_mix][voice_sc]"
+        )
+        filter_parts.append(
+            f"[{music_input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{music_trim_sec:.3f},asetpts=PTS-STARTPTS,"
+            "highpass=f=40,equalizer=f=2800:t=q:w=1.0:g=-3,volume=0.22,"
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[music_bed]"
+        )
+        filter_parts.append(
+            "[music_bed][voice_sc]sidechaincompress=threshold=0.03:ratio=6:"
+            "attack=20:release=250:makeup=1[music_ducked]"
+        )
+        filter_parts.append(
+            "[voice_mix][music_ducked]amix=inputs=2:duration=first:"
+            "dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+        )
+    elif has_music and not has_audio:
+        filter_parts.append(
+            f"[{music_input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{total_out_sec:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f},"
+            "loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+        )
+    elif has_audio:
+        # Preserve original voice audio (user picks trending music manually in TikTok Drafts),
+        # loudness-normalized to -14 LUFS for consistent playback.
+        filter_parts.append("[a_cat]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+
+
 def build_ffmpeg_command(
     source_path: str | Path,
     output_path: str | Path,
@@ -112,6 +164,7 @@ def build_ffmpeg_command(
     ass_path: str | Path | None = None,
     account_profile: AccountProfile | None = None,
     has_audio: bool = True,
+    music_path: str | Path | None = None,
 ) -> list[str]:
     """Compile an EditPlan + ThemePreset into a deterministic FFmpeg render command."""
     preset = theme or get_theme(edit_plan.theme_id)
@@ -120,6 +173,14 @@ def build_ffmpeg_command(
         segments[i].start_sec >= segments[i - 1].end_sec for i in range(1, len(segments))
     )
     use_trim = is_monotonic
+
+    total_out_sec = max(
+        0.5,
+        sum(
+            max(0.05, seg.duration() / max(0.75, min(1.5, float(seg.speed))))
+            for seg in segments
+        ),
+    )
 
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
@@ -155,10 +216,18 @@ def build_ffmpeg_command(
 
     filter_parts.append(f"[v_cat]{','.join(video_post)}[vout]")
 
-    if has_audio:
-        # Preserve original voice audio (user picks trending music manually in TikTok Drafts),
-        # loudness-normalized to -14 LUFS for consistent playback.
-        filter_parts.append("[a_cat]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+    next_input_idx = 1 if use_trim else n_segs
+    has_music = music_path is not None
+    music_input_idx = next_input_idx
+    null_audio_input_idx = next_input_idx
+
+    append_audio_mix_filters(
+        filter_parts,
+        has_audio=has_audio,
+        music_path=music_path,
+        music_input_idx=music_input_idx,
+        total_out_sec=total_out_sec,
+    )
 
     filter_complex = ";".join(filter_parts)
 
@@ -174,7 +243,6 @@ def build_ffmpeg_command(
     ]
     if use_trim:
         cmd.extend(["-i", str(source_path)])
-        null_audio_input_idx = 1
     else:
         # Per-segment fast seek keeps RAM flat for nonlinear cold-open or replay cuts.
         for seg in segments:
@@ -188,11 +256,13 @@ def build_ffmpeg_command(
                     str(source_path),
                 ]
             )
-        null_audio_input_idx = len(segments)
 
-    if not has_audio:
+    if has_music:
+        cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+    elif not has_audio:
         cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
 
+    audio_map = "[aout]" if (has_audio or has_music) else f"{null_audio_input_idx}:a"
     cmd.extend(
         [
             "-filter_complex",
@@ -200,7 +270,7 @@ def build_ffmpeg_command(
             "-map",
             "[vout]",
             "-map",
-            "[aout]" if has_audio else f"{null_audio_input_idx}:a",
+            audio_map,
             "-c:v",
             "libx264",
             "-threads",
@@ -357,6 +427,14 @@ async def render_video(
     prepared_ass = prepare_ass_file(edit_plan, theme, ass_target, account_profile)
     has_audio = probe_has_audio(source_path)
 
+    music_file: Path | None = None
+    if edit_plan.music_path:
+        cand = Path(edit_plan.music_path)
+        if cand.exists():
+            music_file = cand
+        else:
+            logger.warning("Configured music file not found at %s; rendering without music", cand)
+
     cmd = build_ffmpeg_command(
         source_path=source_path,
         output_path=out,
@@ -365,6 +443,7 @@ async def render_video(
         ass_path=prepared_ass,
         account_profile=account_profile,
         has_audio=has_audio,
+        music_path=music_file,
     )
 
     async with _get_render_lock():

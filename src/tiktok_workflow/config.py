@@ -51,12 +51,16 @@ class AppSettings:
     telegram_file_base_url: str | None = None
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash"
+    gemini_image_model: str = "gemini-3.1-flash-lite-image"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    faceless_voice: str = "Fenrir"
     ai_provider: str = "gemini"
     enable_critic_pass: bool = True
     tiktok_client_key: str = ""
     tiktok_client_secret: str = ""
     tiktok_redirect_uri: str = "http://localhost:8080/auth/tiktok/callback"
-    tiktok_oauth_scope: str = "video.upload"
+    tiktok_oauth_scope: str = "video.upload,video.publish"
+    tiktok_privacy_level: str = "PUBLIC_TO_EVERYONE"
     public_base_url: str = "http://localhost:8080"
     host: str = "0.0.0.0"
     port: int = 8080
@@ -79,10 +83,20 @@ class AppSettings:
     def rendered_dir(self) -> Path:
         return self.data_dir / "rendered"
 
+    @property
+    def music_dir(self) -> Path:
+        return self.data_dir / "music"
+
+    @property
+    def faceless_dir(self) -> Path:
+        return self.data_dir / "faceless"
+
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.raw_uploads_dir.mkdir(parents=True, exist_ok=True)
         self.rendered_dir.mkdir(parents=True, exist_ok=True)
+        self.music_dir.mkdir(parents=True, exist_ok=True)
+        self.faceless_dir.mkdir(parents=True, exist_ok=True)
 
     def get_timezone(self) -> tzinfo:
         return resolve_timezone(self.default_timezone)
@@ -133,13 +147,29 @@ def load_settings(accounts_path: str | Path | None = None) -> AppSettings:
         telegram_file_base_url=os.getenv("TELEGRAM_FILE_BASE_URL", "").strip() or None,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
+        gemini_image_model=(
+            os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
+            or "gemini-3.1-flash-lite-image"
+        ),
+        gemini_tts_model=(
+            os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
+            or "gemini-3.8-flash-tts"
+        ),
+        faceless_voice=os.getenv("FACELESS_VOICE", "Fenrir").strip() or "Fenrir",
         ai_provider=os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
         enable_critic_pass=os.getenv("ENABLE_CRITIC_PASS", "true").strip().lower()
         not in ("0", "false", "no"),
         tiktok_client_key=os.getenv("TIKTOK_CLIENT_KEY", "").strip(),
         tiktok_client_secret=os.getenv("TIKTOK_CLIENT_SECRET", "").strip(),
         tiktok_redirect_uri=os.getenv("TIKTOK_REDIRECT_URI", default_redirect).strip(),
-        tiktok_oauth_scope=os.getenv("TIKTOK_OAUTH_SCOPE", "video.upload").strip() or "video.upload",
+        tiktok_oauth_scope=(
+            os.getenv("TIKTOK_OAUTH_SCOPE", "video.upload,video.publish").strip()
+            or "video.upload,video.publish"
+        ),
+        tiktok_privacy_level=(
+            os.getenv("TIKTOK_PRIVACY_LEVEL", "PUBLIC_TO_EVERYONE").strip()
+            or "PUBLIC_TO_EVERYONE"
+        ),
         public_base_url=public_base,
         host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
         port=int(os.getenv("PORT", "8080")),

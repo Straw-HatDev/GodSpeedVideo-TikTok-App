@@ -8,7 +8,9 @@ import signal
 
 from tiktok_workflow.agents import AgentOrchestrator, build_ai_provider
 from tiktok_workflow.config import AppSettings, load_settings
+from tiktok_workflow.faceless import build_faceless_generator
 from tiktok_workflow.learning import LearningEngine
+from tiktok_workflow.music import MusicLibrary
 from tiktok_workflow.scheduler import DraftScheduler
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_bot import TelegramWorkflowBot
@@ -54,12 +56,22 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         accounts_config=cfg.accounts_config,
         api_key=cfg.gemini_api_key,
     )
+    faceless_generator = build_faceless_generator(
+        cfg.ai_provider,
+        api_key=cfg.gemini_api_key,
+        text_model=cfg.gemini_model,
+        image_model=cfg.gemini_image_model,
+        tts_model=cfg.gemini_tts_model,
+        default_voice=cfg.faceless_voice,
+    )
     orchestrator = AgentOrchestrator(
         accounts_config=cfg.accounts_config,
         ai_provider=ai_provider,
         storage=storage,
         rendered_dir=cfg.rendered_dir,
         learning_engine=learning_engine,
+        faceless_generator=faceless_generator,
+        faceless_dir=cfg.faceless_dir,
     )
     tiktok_client = TikTokClient(
         client_key=cfg.tiktok_client_key,
@@ -68,12 +80,14 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         storage=storage,
         oauth_scope=cfg.tiktok_oauth_scope,
     )
+    music_library = MusicLibrary(cfg.music_dir)
     menu_engine = MenuEngine(
         storage=storage,
         accounts_config=cfg.accounts_config,
         orchestrator=orchestrator,
         timezone_name=cfg.default_timezone,
         learning_engine=learning_engine,
+        music_library=music_library,
     )
     bot = TelegramWorkflowBot(
         settings=cfg,
@@ -89,7 +103,9 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         poll_interval_seconds=cfg.scheduler_poll_seconds,
         max_retries=cfg.max_job_retries,
         learning_engine=learning_engine,
+        preferred_privacy=cfg.tiktok_privacy_level,
     )
+    bot.scheduler = scheduler
     web_app = create_web_app(
         storage=storage,
         accounts_config=cfg.accounts_config,

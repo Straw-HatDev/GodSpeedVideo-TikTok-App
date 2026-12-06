@@ -209,6 +209,85 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         self.assertNotIn("[0:a]", fc)
         self.assertNotIn("loudnorm", fc)
 
+    def test_ffmpeg_command_mixes_music_with_vocal_highlight_and_noise_reduction(self) -> None:
+        plan = EditPlan(
+            account_id="face_a",
+            theme_id="warm_cinematic",
+            segments=[
+                VideoSegment(start_sec=0.0, end_sec=5.0, zoom_factor=1.05),
+                VideoSegment(start_sec=6.0, end_sec=12.0, zoom_factor=1.12),
+            ],
+            music_path="data/music/lofi_beat.mp3",
+        )
+        cmd = build_ffmpeg_command(
+            source_path="raw.mp4",
+            output_path="out_music.mp4",
+            edit_plan=plan,
+            theme=get_theme("warm_cinematic"),
+            account_profile=self.accounts_cfg.get("face_a"),
+            has_audio=True,
+            music_path="data/music/lofi_beat.mp3",
+        )
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("-stream_loop", cmd)
+        self.assertIn("data/music/lofi_beat.mp3", cmd)
+        self.assertIn("highpass=f=90,lowpass=f=12000,afftdn=nf=-25:tn=1", fc)
+        self.assertIn("equalizer=f=3000:t=q:w=1.2:g=3.5", fc)
+        self.assertIn("acompressor=", fc)
+        self.assertIn("loudnorm=I=-14", fc)
+        self.assertIn("equalizer=f=2800:t=q:w=1.0:g=-3", fc)
+        self.assertIn("[1:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:11.500", fc)
+        self.assertIn("afade=t=out", fc)
+        self.assertIn("sidechaincompress=", fc)
+        self.assertIn("amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]", fc)
+        self.assertEqual(cmd[cmd.index("-map", cmd.index("-map") + 1) + 1], "[aout]")
+
+    def test_ffmpeg_command_silent_source_with_music_and_nonlinear_idx(self) -> None:
+        # Silent clip + music uses music directly as [aout] without anullsrc
+        plan_silent = EditPlan(
+            account_id="face_a",
+            theme_id="warm_cinematic",
+            segments=[VideoSegment(start_sec=0.0, end_sec=8.0)],
+            music_path="data/music/bed.mp3",
+        )
+        cmd_silent = build_ffmpeg_command(
+            source_path="muted.mp4",
+            output_path="muted_music.mp4",
+            edit_plan=plan_silent,
+            theme=get_theme("warm_cinematic"),
+            account_profile=self.accounts_cfg.get("face_a"),
+            has_audio=False,
+            music_path="data/music/bed.mp3",
+        )
+        fc_silent = cmd_silent[cmd_silent.index("-filter_complex") + 1]
+        self.assertNotIn("anullsrc", " ".join(cmd_silent))
+        self.assertIn("[1:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:8.000", fc_silent)
+        self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11[aout]", fc_silent)
+        self.assertIn("-shortest", cmd_silent)
+        self.assertIn("[aout]", cmd_silent)
+
+        # Nonlinear 2-segment edit -> music input index is 2
+        plan_nl = EditPlan(
+            account_id="face_b",
+            theme_id="neon_highlight",
+            segments=[
+                VideoSegment(start_sec=8.0, end_sec=10.0, speed=1.25),
+                VideoSegment(start_sec=0.0, end_sec=5.0, speed=1.0),
+            ],
+            music_path="data/music/bed.mp3",
+        )
+        cmd_nl = build_ffmpeg_command(
+            source_path="raw.mp4",
+            output_path="nl_music.mp4",
+            edit_plan=plan_nl,
+            theme=get_theme("neon_highlight"),
+            account_profile=self.accounts_cfg.get("face_b"),
+            has_audio=True,
+            music_path="data/music/bed.mp3",
+        )
+        fc_nl = cmd_nl[cmd_nl.index("-filter_complex") + 1]
+        self.assertIn("[2:a]aformat=sample_rates=44100:channel_layouts=stereo", fc_nl)
+
 
 if __name__ == "__main__":
     unittest.main()

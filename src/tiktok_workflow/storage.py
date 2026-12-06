@@ -13,6 +13,7 @@ from tiktok_workflow.models import (
     JobStatus,
     OAuthTokenRecord,
     PostMetricsRecord,
+    PublishTarget,
     SessionStep,
     TelegramSession,
     VideoJob,
@@ -72,6 +73,8 @@ class WorkflowStorage:
                     publish_id TEXT,
                     error_message TEXT,
                     retry_count INTEGER NOT NULL DEFAULT 0,
+                    music_path TEXT,
+                    publish_target TEXT NOT NULL DEFAULT 'draft',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -90,10 +93,15 @@ class WorkflowStorage:
                     video_duration_sec REAL NOT NULL,
                     target_selection TEXT NOT NULL,
                     selected_theme_override TEXT,
+                    selected_music_path TEXT,
                     scheduled_at_iso TEXT,
+                    publish_target TEXT NOT NULL DEFAULT 'draft',
                     state TEXT NOT NULL,
                     active_job_ids_json TEXT NOT NULL,
                     editing_job_id TEXT,
+                    session_mode TEXT NOT NULL DEFAULT 'video_edit',
+                    faceless_topic TEXT,
+                    faceless_hook_style TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -147,6 +155,44 @@ class WorkflowStorage:
                 CREATE INDEX IF NOT EXISTS idx_post_metrics_job
                 ON post_metrics (job_id, recorded_at DESC);
                 """
+            )
+            self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        job_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(video_jobs)").fetchall()
+        }
+        if "music_path" not in job_cols:
+            self._conn.execute("ALTER TABLE video_jobs ADD COLUMN music_path TEXT")
+        if "publish_target" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE video_jobs ADD COLUMN publish_target TEXT NOT NULL DEFAULT 'draft'"
+            )
+
+        session_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(telegram_sessions)").fetchall()
+        }
+        if "selected_music_path" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE telegram_sessions ADD COLUMN selected_music_path TEXT"
+            )
+        if "publish_target" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE telegram_sessions ADD COLUMN publish_target TEXT NOT NULL DEFAULT 'draft'"
+            )
+        if "session_mode" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE telegram_sessions ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'video_edit'"
+            )
+        if "faceless_topic" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE telegram_sessions ADD COLUMN faceless_topic TEXT"
+            )
+        if "faceless_hook_style" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE telegram_sessions ADD COLUMN faceless_hook_style TEXT"
             )
 
     def close(self) -> None:
@@ -264,6 +310,8 @@ class WorkflowStorage:
             publish_id=row["publish_id"],
             error_message=row["error_message"],
             retry_count=int(row["retry_count"]),
+            music_path=row["music_path"],
+            publish_target=PublishTarget(str(row["publish_target"] or "draft")),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
@@ -278,9 +326,9 @@ class WorkflowStorage:
                     source_video_path, rendered_video_path, theme_id,
                     edit_plan_json, caption, hashtags_json, status,
                     scheduled_at, publish_id, error_message, retry_count,
-                    created_at, updated_at
+                    music_path, publish_target, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     rendered_video_path=excluded.rendered_video_path,
                     theme_id=excluded.theme_id,
@@ -292,6 +340,8 @@ class WorkflowStorage:
                     publish_id=excluded.publish_id,
                     error_message=excluded.error_message,
                     retry_count=excluded.retry_count,
+                    music_path=excluded.music_path,
+                    publish_target=excluded.publish_target,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -311,6 +361,8 @@ class WorkflowStorage:
                     job.publish_id,
                     job.error_message,
                     job.retry_count,
+                    job.music_path,
+                    job.publish_target.value,
                     job.created_at,
                     job.updated_at,
                 ),
@@ -454,10 +506,15 @@ class WorkflowStorage:
             video_duration_sec=float(row["video_duration_sec"]),
             target_selection=str(row["target_selection"]),
             selected_theme_override=row["selected_theme_override"],
+            selected_music_path=row["selected_music_path"],
             scheduled_at_iso=row["scheduled_at_iso"],
+            publish_target=PublishTarget(str(row["publish_target"] or "draft")),
             state=SessionStep(str(row["state"])),
             active_job_ids=[str(j) for j in json.loads(row["active_job_ids_json"])],
             editing_job_id=row["editing_job_id"],
+            session_mode=str(row["session_mode"] or "video_edit"),
+            faceless_topic=row["faceless_topic"],
+            faceless_hook_style=row["faceless_hook_style"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
@@ -470,17 +527,24 @@ class WorkflowStorage:
                 INSERT INTO telegram_sessions (
                     session_id, chat_id, user_id, source_video_path,
                     video_duration_sec, target_selection, selected_theme_override,
-                    scheduled_at_iso, state, active_job_ids_json, editing_job_id,
+                    selected_music_path, scheduled_at_iso, publish_target, state,
+                    active_job_ids_json, editing_job_id,
+                    session_mode, faceless_topic, faceless_hook_style,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     target_selection=excluded.target_selection,
                     selected_theme_override=excluded.selected_theme_override,
+                    selected_music_path=excluded.selected_music_path,
                     scheduled_at_iso=excluded.scheduled_at_iso,
+                    publish_target=excluded.publish_target,
                     state=excluded.state,
                     active_job_ids_json=excluded.active_job_ids_json,
                     editing_job_id=excluded.editing_job_id,
+                    session_mode=excluded.session_mode,
+                    faceless_topic=excluded.faceless_topic,
+                    faceless_hook_style=excluded.faceless_hook_style,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -491,10 +555,15 @@ class WorkflowStorage:
                     session.video_duration_sec,
                     session.target_selection,
                     session.selected_theme_override,
+                    session.selected_music_path,
                     session.scheduled_at_iso,
+                    session.publish_target.value,
                     session.state.value,
                     json.dumps(session.active_job_ids),
                     session.editing_job_id,
+                    session.session_mode,
+                    session.faceless_topic,
+                    session.faceless_hook_style,
                     session.created_at,
                     session.updated_at,
                 ),

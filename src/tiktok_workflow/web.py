@@ -108,6 +108,7 @@ def build_health_payload(storage: WorkflowStorage) -> dict[str, Any]:
         "connected_accounts": storage.list_connected_accounts(),
         "approved_jobs": len(storage.list_jobs(status=JobStatus.APPROVED, limit=500)),
         "sent_to_inbox_jobs": len(storage.list_jobs(status=JobStatus.SENT_TO_INBOX, limit=500)),
+        "published_jobs": len(storage.list_jobs(status=JobStatus.PUBLISHED, limit=500)),
     }
 
 

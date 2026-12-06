@@ -16,6 +16,7 @@ from tiktok_workflow.tiktok_client import (
     DEFAULT_CHUNK_SIZE_BYTES,
     SINGLE_UPLOAD_LIMIT_BYTES,
     HttpResponse,
+    TikTokAuthError,
     TikTokClient,
     compute_upload_chunks,
 )
@@ -238,6 +239,116 @@ class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Terms of Service", terms)
         self.assertIn("TikTok", terms)
+
+    async def test_direct_post_creator_info_init_and_scope_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                video_file = Path(tmp) / "direct.mp4"
+                video_file.write_bytes(b"1" * 2048)
+
+                # 1. Token without video.publish scope raises TikTokAuthError
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="face_a",
+                        open_id="open_a",
+                        access_token="act_draft_only",
+                        refresh_token="rft",
+                        expires_at=(utc_now() + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(utc_now() + timedelta(days=30)).isoformat(),
+                        scope="video.upload",
+                    )
+                )
+                client_guard = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=RecordingTransport([]),
+                    oauth_scope="video.upload,video.publish",
+                )
+                self.assertIn("video.publish", client_guard.build_authorize_url("s1"))
+                with self.assertRaises(TikTokAuthError):
+                    await client_guard.upload_video_direct("face_a", video_file, title="Hello")
+
+                # 2. Token with video.publish executes creator_info -> video/init -> PUT -> status
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="face_b",
+                        open_id="open_b",
+                        access_token="act_pub",
+                        refresh_token="rft",
+                        expires_at=(utc_now() + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(utc_now() + timedelta(days=30)).isoformat(),
+                        scope="video.upload,video.publish",
+                    )
+                )
+                transport = RecordingTransport(
+                    [
+                        # creator_info/query (unaudited fallback: only SELF_ONLY)
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "privacy_level_options": ["SELF_ONLY"],
+                                        "comment_disabled": False,
+                                        "duet_disabled": True,
+                                        "stitch_disabled": False,
+                                    },
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        # direct video/init
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "publish_id": "v_pub_file~v2.123",
+                                        "upload_url": "https://open-upload.tiktokapis.com/direct/1",
+                                    },
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(status_code=201, body=b""),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "PUBLISH_COMPLETE"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                    ]
+                )
+                client = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=transport,
+                    poll_interval_sec=0.01,
+                    oauth_scope="video.upload,video.publish",
+                )
+                pub_id = await client.upload_video_direct(
+                    "face_b",
+                    video_file,
+                    title="My direct TikTok post #fyp",
+                    preferred_privacy="PUBLIC_TO_EVERYONE",
+                )
+                self.assertEqual(pub_id, "v_pub_file~v2.123")
+                self.assertIn("/v2/post/publish/creator_info/query/", transport.calls[0]["url"])
+                init_call = transport.calls[1]
+                self.assertIn("/v2/post/publish/video/init/", init_call["url"])
+                self.assertEqual(init_call["json_body"]["post_info"]["title"], "My direct TikTok post #fyp")
+                self.assertEqual(init_call["json_body"]["post_info"]["privacy_level"], "SELF_ONLY")
+                self.assertTrue(init_call["json_body"]["post_info"]["disable_duet"])
+            finally:
+                storage.close()
 
 
 if __name__ == "__main__":
