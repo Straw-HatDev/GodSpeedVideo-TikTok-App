@@ -12,12 +12,6 @@ from typing import TYPE_CHECKING
 from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
 from tiktok_workflow.agents.base_agent import AccountAgent, align_segments_to_beat_drop
 from tiktok_workflow.config import AccountsConfig
-from tiktok_workflow.faceless import (
-    FacelessGenerator,
-    FacelessPlan,
-    RuleBasedFacelessGenerator,
-    render_faceless_video,
-)
 from tiktok_workflow.models import (
     EditPlan,
     JobStatus,
@@ -26,7 +20,7 @@ from tiktok_workflow.models import (
     VideoJob,
     utc_now,
 )
-from tiktok_workflow.music import analyze_music_beats
+from tiktok_workflow.music import MusicBeatAnalysis, analyze_music_beats
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.video_editor import detect_silences, probe_has_audio, render_video
 
@@ -66,22 +60,12 @@ class AgentOrchestrator:
         storage: WorkflowStorage | None = None,
         rendered_dir: Path | str = Path("data/rendered"),
         learning_engine: LearningEngine | None = None,
-        faceless_generator: FacelessGenerator | None = None,
-        faceless_dir: Path | str | None = None,
     ) -> None:
         self.accounts_config = accounts_config
         self.ai_provider = ai_provider
         self.storage = storage
         self.rendered_dir = Path(rendered_dir)
         self.learning_engine = learning_engine
-        self.faceless_generator: FacelessGenerator = (
-            faceless_generator or RuleBasedFacelessGenerator()
-        )
-        self.faceless_dir = (
-            Path(faceless_dir)
-            if faceless_dir is not None
-            else self.rendered_dir.parent / "faceless"
-        )
         self.agents: dict[str, AccountAgent] = {
             account_id: AccountAgent(profile=profile, ai_provider=ai_provider)
             for account_id, profile in accounts_config.accounts.items()
@@ -102,8 +86,10 @@ class AgentOrchestrator:
         theme_override: str | None = None,
         music_path: str | None = None,
         stagger: bool = True,
+        edit_style: str = "standard",
     ) -> list[tuple[EditPlan, str]]:
         """Generate differentiated (EditPlan, scheduled_at_iso) pairs for target accounts."""
+        style = "edit" if edit_style == "edit" else "standard"
         account_ids = resolve_target_accounts(target_selection)
         base_dt = _parse_iso(base_scheduled_at) if base_scheduled_at else utc_now() + timedelta(minutes=15)
         min_gap = timedelta(hours=self.accounts_config.min_stagger_hours)
@@ -112,15 +98,26 @@ class AgentOrchestrator:
             if video_path.exists()
             else None
         )
-        beat_analysis = (
-            await asyncio.to_thread(analyze_music_beats, Path(music_path))
-            if music_path and Path(music_path).exists()
-            else None
-        )
+
+        beat_analysis: MusicBeatAnalysis | None = None
+        if style == "edit":
+            if music_path and Path(music_path).exists():
+                beat_analysis = await asyncio.to_thread(
+                    analyze_music_beats,
+                    Path(music_path),
+                    target_duration_sec=video_duration_sec,
+                )
+            elif video_path.exists() and await asyncio.to_thread(probe_has_audio, video_path):
+                beat_analysis = await asyncio.to_thread(
+                    analyze_music_beats,
+                    video_path,
+                    target_duration_sec=video_duration_sec,
+                )
 
         results: list[tuple[EditPlan, str]] = []
-        primary_plan: EditPlan | None = None
-        primary_schedule_iso: str | None = None
+        used_hashtags: list[str] = []
+        used_themes: set[str] = set()
+        used_captions: list[str] = []
         prev_schedule_dt: datetime | None = None
 
         for idx, account_id in enumerate(account_ids):
@@ -129,18 +126,18 @@ class AgentOrchestrator:
             apply_override = theme_override
 
             if idx > 0:
-                if agent.profile.creative_mode:
-                    # Keep creative_mode accounts unrestricted and free from theme override collisions.
+                avoid_theme = next(
+                    (t for t in agent.profile.visual_theme_pool if t in used_themes),
+                    next(iter(used_themes), None),
+                )
+                constraints = DifferentiationConstraints(
+                    avoid_theme_id=avoid_theme,
+                    avoid_hashtags=list(used_hashtags),
+                    avoid_caption=used_captions[-1] if used_captions else None,
+                    avoid_scheduled_at=prev_schedule_dt.isoformat() if prev_schedule_dt else None,
+                )
+                if apply_override in used_themes:
                     apply_override = None
-                elif primary_plan is not None:
-                    constraints = DifferentiationConstraints(
-                        avoid_theme_id=primary_plan.theme_id,
-                        avoid_hashtags=list(primary_plan.hashtags),
-                        avoid_caption=primary_plan.caption,
-                        avoid_scheduled_at=primary_schedule_iso,
-                    )
-                    if apply_override == primary_plan.theme_id:
-                        apply_override = None
 
             playbook_ctx = (
                 self.learning_engine.build_prompt_context(account_id)
@@ -155,6 +152,7 @@ class AgentOrchestrator:
                 playbook_context=playbook_ctx,
                 silence_ranges=silence_ranges,
                 beat_analysis=beat_analysis,
+                edit_style=style,
             )
 
             sched_dt = base_dt
@@ -163,21 +161,21 @@ class AgentOrchestrator:
 
             sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
             prev_schedule_dt = sched_dt
-            if idx == 0:
-                primary_plan = plan
-                primary_schedule_iso = sched_iso
+            used_themes.add(plan.theme_id)
+            used_hashtags.extend(plan.hashtags)
+            used_captions.append(plan.caption)
 
             results.append((plan, sched_iso))
 
-        if len(results) >= 2 and not self.accounts_config.get(results[1][0].account_id).creative_mode:
-            pair = self.ensure_differentiated_pair(results[0], results[1], stagger=stagger)
-            results[0], results[1] = pair[0], pair[1]
-            if len(results) >= 3 and stagger:
-                dt_second = _parse_iso(results[1][1])
-                dt_third = _parse_iso(results[2][1])
-                if (dt_third - dt_second) < min_gap:
-                    dt_third = dt_second + min_gap
-                results[2] = (results[2][0], dt_third.astimezone(timezone.utc).isoformat())
+        if len(results) >= 2:
+            for i in range(len(results)):
+                for j in range(i + 1, len(results)):
+                    pair = self.ensure_differentiated_pair(
+                        results[i],
+                        results[j],
+                        stagger=stagger and (j == i + 1),
+                    )
+                    results[i], results[j] = pair[0], pair[1]
         return results
 
     def ensure_differentiated_pair(
@@ -223,10 +221,10 @@ class AgentOrchestrator:
         ):
             plan_b.segments[0].zoom_factor = round(min(1.30, plan_a.segments[0].zoom_factor + 0.12), 2)
 
-        # 5. Enforce text_mode on paired accounts
+        # 5. Enforce text_mode / edit_style on paired accounts
         for plan in (plan_a, plan_b):
             prof = self.accounts_config.get(plan.account_id)
-            if prof.text_mode == TextMode.CAPTION_ONLY:
+            if plan.edit_style == "edit" or prof.text_mode == TextMode.CAPTION_ONLY:
                 plan.overlays = []
                 plan.subtitles = []
             elif prof.text_mode == TextMode.SUBTITLES_ONLY:
@@ -258,8 +256,10 @@ class AgentOrchestrator:
         publish_target: PublishTarget = PublishTarget.DRAFT,
         stagger: bool = True,
         render: bool = True,
+        edit_style: str = "standard",
     ) -> list[VideoJob]:
         """Run agents, render per-account MP4 files, and persist awaiting-review VideoJobs."""
+        style = "edit" if edit_style == "edit" else "standard"
         planned = await self.plan_for_selection(
             target_selection=target_selection,
             video_path=source_video_path,
@@ -268,6 +268,7 @@ class AgentOrchestrator:
             theme_override=theme_override,
             music_path=music_path,
             stagger=stagger,
+            edit_style=style,
         )
 
         source_has_audio = (
@@ -281,10 +282,13 @@ class AgentOrchestrator:
 
         for plan, sched_iso in planned:
             plan.music_path = music_path
-            if not source_has_audio:
+            plan.edit_style = style
+            if not source_has_audio or style == "edit":
                 plan.subtitles = []
             job_id = uuid.uuid4().hex[:12]
-            output_path = self.rendered_dir / f"{batch_id}_{plan.account_id}_{job_id}.mp4"
+            account_out_dir = self.rendered_dir / plan.account_id
+            account_out_dir.mkdir(parents=True, exist_ok=True)
+            output_path = account_out_dir / f"{batch_id}_{job_id}.mp4"
             profile = self.accounts_config.get(plan.account_id)
 
             if render:
@@ -311,84 +315,13 @@ class AgentOrchestrator:
                 scheduled_at=sched_iso,
                 music_path=music_path,
                 publish_target=publish_target,
+                edit_style=style,
             )
             if self.storage is not None:
                 self.storage.save_job(job)
             jobs.append(job)
 
         return jobs
-
-    async def create_and_render_faceless_job(
-        self,
-        *,
-        batch_id: str,
-        chat_id: int,
-        user_id: int,
-        account_id: str = "face_b",
-        hook_style: str = "trending_auto",
-        topic: str | None = None,
-        base_scheduled_at: str | None = None,
-        theme_override: str | None = None,
-        music_path: str | None = None,
-        publish_target: PublishTarget = PublishTarget.DRAFT,
-        render: bool = True,
-    ) -> VideoJob:
-        """Generate a faceless narrated script, 9:16 visuals, TTS audio, and render MP4."""
-        profile = self.accounts_config.get(account_id)
-        job_id = uuid.uuid4().hex[:12]
-        assets_dir = self.faceless_dir / f"{batch_id}_{job_id}"
-        playbook_ctx = (
-            self.learning_engine.build_prompt_context(account_id)
-            if self.learning_engine is not None
-            else ""
-        )
-        plan = await self.faceless_generator.generate_plan(
-            account=profile,
-            assets_dir=assets_dir,
-            hook_style=hook_style,
-            topic=topic,
-            theme_override=theme_override,
-            playbook_context=playbook_ctx,
-            synthesize_assets=render,
-        )
-        plan.music_path = music_path
-
-        self.rendered_dir.mkdir(parents=True, exist_ok=True)
-        output_path = self.rendered_dir / f"{batch_id}_{account_id}_{job_id}.mp4"
-        if render:
-            await render_faceless_video(
-                plan=plan,
-                output_path=output_path,
-                account_profile=profile,
-            )
-
-        sched_dt = (
-            _parse_iso(base_scheduled_at)
-            if base_scheduled_at
-            else utc_now() + timedelta(minutes=15)
-        )
-        sched_iso = sched_dt.astimezone(timezone.utc).isoformat()
-
-        job = VideoJob(
-            job_id=job_id,
-            batch_id=batch_id,
-            chat_id=chat_id,
-            user_id=user_id,
-            account_id=account_id,
-            source_video_path=str(assets_dir),
-            rendered_video_path=str(output_path),
-            theme_id=plan.theme_id,
-            edit_plan_json=json.dumps(plan.to_dict()),
-            caption=plan.caption,
-            hashtags=list(plan.hashtags),
-            status=JobStatus.AWAITING_REVIEW,
-            scheduled_at=sched_iso,
-            music_path=music_path,
-            publish_target=publish_target,
-        )
-        if self.storage is not None:
-            self.storage.save_job(job)
-        return job
 
     async def rerender_job_with_theme(
         self,
@@ -402,33 +335,19 @@ class AgentOrchestrator:
         profile = self.accounts_config.get(job.account_id)
         output_path = Path(job.rendered_video_path)
 
-        if payload.get("mode") == "faceless":
-            plan = FacelessPlan.from_dict(payload)
-            plan.theme_id = new_theme_id
-            if plan.music_path is None and job.music_path:
-                plan.music_path = job.music_path
-            if render:
-                await render_faceless_video(
-                    plan=plan,
-                    output_path=output_path,
-                    account_profile=profile,
-                )
-            job.theme_id = new_theme_id
-            job.edit_plan_json = json.dumps(plan.to_dict())
-        else:
-            plan_edit = EditPlan.from_dict(payload)
-            plan_edit.theme_id = new_theme_id
-            if plan_edit.music_path is None and job.music_path:
-                plan_edit.music_path = job.music_path
-            if render:
-                await render_video(
-                    source_path=Path(job.source_video_path),
-                    output_path=output_path,
-                    edit_plan=plan_edit,
-                    account_profile=profile,
-                )
-            job.theme_id = new_theme_id
-            job.edit_plan_json = json.dumps(plan_edit.to_dict())
+        plan_edit = EditPlan.from_dict(payload)
+        plan_edit.theme_id = new_theme_id
+        if plan_edit.music_path is None and job.music_path:
+            plan_edit.music_path = job.music_path
+        if render:
+            await render_video(
+                source_path=Path(job.source_video_path),
+                output_path=output_path,
+                edit_plan=plan_edit,
+                account_profile=profile,
+            )
+        job.theme_id = new_theme_id
+        job.edit_plan_json = json.dumps(plan_edit.to_dict())
 
         if self.storage is not None:
             self.storage.save_job(job)
@@ -446,38 +365,28 @@ class AgentOrchestrator:
         profile = self.accounts_config.get(job.account_id)
         output_path = Path(job.rendered_video_path)
 
-        if payload.get("mode") == "faceless":
-            plan = FacelessPlan.from_dict(payload)
-            plan.music_path = new_music_path
-            if render:
-                await render_faceless_video(
-                    plan=plan,
-                    output_path=output_path,
-                    account_profile=profile,
+        plan_edit = EditPlan.from_dict(payload)
+        if not plan_edit.edit_style:
+            plan_edit.edit_style = job.edit_style
+        plan_edit.music_path = new_music_path
+        if plan_edit.edit_style == "edit" and new_music_path and Path(new_music_path).exists():
+            beat_analysis = await asyncio.to_thread(analyze_music_beats, Path(new_music_path))
+            if beat_analysis is not None:
+                plan_edit.segments = align_segments_to_beat_drop(
+                    plan_edit.segments,
+                    beat_analysis,
+                    creative_mode=True,
+                    account_id=profile.account_id,
                 )
-            job.music_path = new_music_path
-            job.edit_plan_json = json.dumps(plan.to_dict())
-        else:
-            plan_edit = EditPlan.from_dict(payload)
-            plan_edit.music_path = new_music_path
-            if new_music_path and Path(new_music_path).exists():
-                beat_analysis = await asyncio.to_thread(analyze_music_beats, Path(new_music_path))
-                if beat_analysis is not None:
-                    plan_edit.segments = align_segments_to_beat_drop(
-                        plan_edit.segments,
-                        beat_analysis,
-                        creative_mode=profile.creative_mode,
-                        account_id=profile.account_id,
-                    )
-            if render:
-                await render_video(
-                    source_path=Path(job.source_video_path),
-                    output_path=output_path,
-                    edit_plan=plan_edit,
-                    account_profile=profile,
-                )
-            job.music_path = new_music_path
-            job.edit_plan_json = json.dumps(plan_edit.to_dict())
+        if render:
+            await render_video(
+                source_path=Path(job.source_video_path),
+                output_path=output_path,
+                edit_plan=plan_edit,
+                account_profile=profile,
+            )
+        job.music_path = new_music_path
+        job.edit_plan_json = json.dumps(plan_edit.to_dict())
 
         if self.storage is not None:
             self.storage.save_job(job)

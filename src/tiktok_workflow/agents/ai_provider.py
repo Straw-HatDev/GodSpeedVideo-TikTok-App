@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -40,6 +42,7 @@ class AIProvider(Protocol):
         account: AccountProfile,
         theme_override: str | None = None,
         constraints: DifferentiationConstraints | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan: ...
 
 
@@ -54,8 +57,10 @@ class RuleBasedAIProvider:
         account: AccountProfile,
         theme_override: str | None = None,
         constraints: DifferentiationConstraints | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan:
         duration = max(3.0, float(video_duration_sec))
+        style = "edit" if edit_style == "edit" else "standard"
         avoid_theme = constraints.avoid_theme_id if constraints else None
         avoid_tags = {t.lower() for t in (constraints.avoid_hashtags if constraints else [])}
         avoid_caption = (constraints.avoid_caption or "").strip().lower() if constraints else ""
@@ -69,8 +74,8 @@ class RuleBasedAIProvider:
             candidates = [t for t in account.visual_theme_pool if t != avoid_theme]
             theme_id = candidates[0] if candidates else account.default_theme_id
 
-        # Build distinct cutting and framing cadence per account style.
-        segments = self._build_segments(duration, account)
+        # Build distinct cutting and framing cadence per account style and edit_style.
+        segments = self._build_segments(duration, account, edit_style=style)
 
         # Pick non-overlapping hashtags from the account's dedicated pool.
         hashtags = [t for t in account.hashtag_pool if t.lower() not in avoid_tags][:5]
@@ -80,22 +85,26 @@ class RuleBasedAIProvider:
         # Build account-specific caption.
         stem_hint = video_path.stem.replace("_", " ").replace("-", " ").strip()
         topic = stem_hint if stem_hint and not stem_hint.isdigit() else "this takeaway"
-        if account.account_id == "face_a":
+        if style == "edit":
+            if account.account_id == "face_a":
+                caption = f"Beat-synced mixtape cut on {topic} — watch every transition."
+            elif account.account_id == "account_c":
+                caption = f"Tight mixtape edit on {topic} — cuts locked to the beat."
+            else:
+                caption = f"Mixtape edit on {topic} — every cut hits on beat."
+        elif account.account_id == "face_a":
             caption = f"Real talk on {topic} — here is what actually changed things for me."
         elif account.account_id == "account_c":
             caption = f"Hot take: stop overcomplicating {topic}. Use this 3-step breakdown instead."
         else:
-            caption = f"Wait until the transition on {topic} — built from scratch."
+            caption = f"Watch how {topic} plays out — here is the key moment."
 
         if caption.strip().lower() == avoid_caption:
             caption = f"[{account.short_label}] {caption}"
 
         overlays: list[TextOverlayCue] = []
         subtitles: list[SubtitleCue] = []
-        if account.text_mode == TextMode.OVERLAYS_AND_SUBTITLES:
-            overlays = self._build_overlays(segments, creative=account.creative_mode)
-            subtitles = self._build_subtitles(segments)
-        elif account.text_mode == TextMode.SUBTITLES_ONLY:
+        if style == "standard" and account.text_mode != TextMode.CAPTION_ONLY:
             subtitles = self._build_subtitles(segments)
 
         return EditPlan(
@@ -107,61 +116,51 @@ class RuleBasedAIProvider:
             caption=caption,
             hashtags=hashtags,
             edit_notes=(
-                f"Cutting={account.cutting_style}, framing={account.framing_bias}, "
-                f"theme={theme_id}, original_voice_kept=True"
+                f"Style={style}, cutting={account.cutting_style}, "
+                f"framing={account.framing_bias}, theme={theme_id}"
             ),
+            edit_style=style,
         )
 
     @staticmethod
-    def _build_segments(duration: float, account: AccountProfile) -> list[VideoSegment]:
-        if account.creative_mode and duration >= 6.0:
-            climax_start = round(duration * 0.72, 3)
-            climax_end = round(min(duration, climax_start + 2.2), 3)
-            setup_end = round(duration * 0.45, 3)
-            return [
-                VideoSegment(
-                    start_sec=climax_start,
-                    end_sec=climax_end,
-                    zoom_factor=1.28,
-                    crop_x_offset=0.04,
-                    reason="Cold-open climax hook",
-                    speed=1.15,
-                    crop_y_offset=-0.04,
-                    effect="vibrant_pop",
-                ),
-                VideoSegment(
-                    start_sec=0.0,
-                    end_sec=setup_end,
-                    zoom_factor=1.06,
-                    crop_x_offset=-0.03,
-                    reason="Fast setup",
-                    speed=1.0,
-                    effect="none",
-                ),
-                VideoSegment(
-                    start_sec=setup_end,
-                    end_sec=climax_start,
-                    zoom_factor=1.35,
-                    crop_x_offset=0.06,
-                    reason="Dramatic pattern interrupt",
-                    speed=0.92,
-                    effect="bw_noir",
-                ),
-                VideoSegment(
-                    start_sec=climax_start,
-                    end_sec=round(duration, 3),
-                    zoom_factor=1.18,
-                    crop_x_offset=0.0,
-                    reason="Cinematic payoff",
-                    speed=1.05,
-                    effect="dreamy_glow",
-                ),
+    def _build_segments(
+        duration: float,
+        account: AccountProfile,
+        *,
+        edit_style: str = "standard",
+    ) -> list[VideoSegment]:
+        if edit_style == "edit":
+            # Monotonic mixtape highlight slices jumping across key visual sections.
+            slice_specs = [
+                (0.05, 0.20, 1.18, 0.04, -0.02, 1.0, "vibrant_pop", "Mixtape opener"),
+                (0.24, 0.42, 1.10, -0.05, 0.02, 1.0, "none", "Beat highlight 2"),
+                (0.47, 0.66, 1.28, 0.06, -0.03, 1.05, "cinematic_teal", "Beat highlight 3"),
+                (0.70, 0.85, 1.14, -0.04, 0.02, 1.0, "warm_glow", "Beat highlight 4"),
+                (0.88, 0.99, 1.24, 0.0, 0.0, 1.0, "dreamy_glow", "Mixtape finale"),
             ]
+            segs: list[VideoSegment] = []
+            for s_frac, e_frac, zoom, cx, cy, spd, fx, reason in slice_specs:
+                s = round(duration * s_frac, 3)
+                e = round(duration * e_frac, 3)
+                if e - s >= 0.35:
+                    segs.append(
+                        VideoSegment(
+                            start_sec=s,
+                            end_sec=e,
+                            zoom_factor=zoom,
+                            crop_x_offset=cx,
+                            crop_y_offset=cy,
+                            speed=spd,
+                            effect=fx,
+                            reason=reason,
+                        )
+                    )
+            if segs:
+                return segs
 
         if account.cutting_style == "rapid_jumpcut" and duration >= 8.0:
-            # Remove small simulated breathing gaps and apply punch-in zoom alternating.
             cut_points = [
-                (0.2, duration * 0.34, 1.18, 0.06, "Punchy hook cut"),
+                (0.2, duration * 0.34, 1.18, 0.06, "Punchy talking/showing cut"),
                 (duration * 0.37, duration * 0.70, 1.12, -0.05, "Tight core point"),
                 (duration * 0.73, max(duration * 0.74, duration - 0.15), 1.22, 0.04, "Strong closer"),
             ]
@@ -177,7 +176,7 @@ class RuleBasedAIProvider:
                 if e > s + 0.3
             ]
 
-        if account.cutting_style == "dynamic_beat" and duration >= 6.0:
+        if account.cutting_style == "dynamic_punch" and duration >= 6.0:
             mid = duration * 0.50
             return [
                 VideoSegment(
@@ -185,7 +184,7 @@ class RuleBasedAIProvider:
                     end_sec=round(mid - 0.1, 3),
                     zoom_factor=1.08,
                     crop_x_offset=0.0,
-                    reason="Hook sequence",
+                    reason="Hook talking/showing sequence",
                 ),
                 VideoSegment(
                     start_sec=round(mid + 0.1, 3),
@@ -204,7 +203,7 @@ class RuleBasedAIProvider:
                 end_sec=round(end_trim, 3),
                 zoom_factor=1.04,
                 crop_x_offset=0.0,
-                reason="Smooth full conversational take",
+                reason="Smooth talking/showing take",
             )
         ]
 
@@ -296,6 +295,7 @@ class GeminiVideoAIProvider:
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan:
         return await asyncio.to_thread(
             self._plan_edit_sync,
@@ -307,6 +307,7 @@ class GeminiVideoAIProvider:
             playbook_context=playbook_context,
             silence_ranges=silence_ranges,
             beat_analysis=beat_analysis,
+            edit_style=edit_style,
         )
 
     def _plan_edit_sync(
@@ -320,21 +321,21 @@ class GeminiVideoAIProvider:
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan:
-        import logging
-        import time
         from google import genai
         from pydantic import BaseModel, Field
 
         logger = logging.getLogger(__name__)
+        style = "edit" if edit_style == "edit" else "standard"
 
         class _SegmentSchema(BaseModel):
             start_sec: float = Field(description="Start timestamp in seconds of source video.")
             end_sec: float = Field(description="End timestamp in seconds of source video.")
-            zoom_factor: float = Field(description="Zoom multiplier between 1.0 and 1.65.")
+            zoom_factor: float = Field(description="Zoom multiplier between 1.0 and 1.55.")
             crop_x_offset: float = Field(description="Horizontal framing offset -0.25 to 0.25.")
             crop_y_offset: float = Field(default=0.0, description="Vertical framing offset -0.25 to 0.25.")
-            speed: float = Field(default=1.0, description="Playback speed 0.75-1.5; 1.0 for normal.")
+            speed: float = Field(default=1.0, description="Playback speed 0.85-1.35; 1.0 for normal.")
             effect: str = Field(
                 default="none",
                 description=(
@@ -389,17 +390,45 @@ class GeminiVideoAIProvider:
                 playbook_context=playbook_context,
                 silence_ranges=silence_ranges,
                 beat_analysis=beat_analysis,
+                edit_style=style,
             )
 
-            model_name = account.ai_model or self.model
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[prompt, uploaded],
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": _EditPlanSchema,
-                },
-            )
+            primary_model = account.ai_model or self.model
+            response = None
+            last_exc: Exception | None = None
+            models_seq = [primary_model, primary_model, self.critic_model]
+            for attempt, m_name in enumerate(models_seq):
+                try:
+                    response = client.models.generate_content(
+                        model=m_name,
+                        contents=[prompt, uploaded],
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": _EditPlanSchema,
+                        },
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    msg_low = str(exc).lower()
+                    is_transient = any(
+                        tok in msg_low for tok in ("503", "429", "unavailable", "resource_exhausted", "overloaded")
+                    )
+                    if not is_transient or attempt == len(models_seq) - 1:
+                        raise
+                    delay = 2.0 * (attempt + 1)
+                    logger.warning(
+                        "Gemini transient error on %s (attempt %d/%d), retrying in %.1fs: %s",
+                        m_name,
+                        attempt + 1,
+                        len(models_seq),
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+            if response is None and last_exc is not None:
+                raise last_exc
+
             payload = (
                 response.parsed.model_dump()
                 if getattr(response, "parsed", None) is not None
@@ -417,6 +446,7 @@ class GeminiVideoAIProvider:
                         playbook_context=playbook_context,
                         silence_ranges=silence_ranges,
                         beat_analysis=beat_analysis,
+                        edit_style=style,
                     )
                     critic_resp = client.models.generate_content(
                         model=self.critic_model,
@@ -437,6 +467,7 @@ class GeminiVideoAIProvider:
                     logger.warning("Critic refinement failed for %s; keeping draft plan", account.account_id, exc_info=True)
 
             payload["account_id"] = account.account_id
+            payload["edit_style"] = style
             return EditPlan.from_dict(payload)
         finally:
             try:
@@ -455,33 +486,49 @@ class GeminiVideoAIProvider:
         playbook_context: str,
         silence_ranges: list[tuple[float, float]] | None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> str:
+        style = "edit" if edit_style == "edit" else "standard"
         silence_str = (
             ", ".join(f"{s:.2f}s-{e:.2f}s" for s, e in silence_ranges)
             if silence_ranges
             else "None detected"
         )
-        beat_note = (
-            f"Music beat drop at {beat_analysis.beat_drop_sec:.2f}s (~{beat_analysis.bpm:.0f} BPM); "
-            "keep pre-drop smooth and align post-drop cuts to beats.\n"
-            if beat_analysis is not None
-            else ""
-        )
         memory_block = playbook_context.strip() or "No prior learned playbook yet."
+        if style == "edit":
+            beat_note = (
+                f"Beat-synced mixtape edit (~{beat_analysis.bpm:.0f} BPM, drop {beat_analysis.beat_drop_sec:.2f}s). "
+                "Ensure ascending highlight segments cut cleanly on audio beats with overlays=[] and subtitles=[].\n"
+                if beat_analysis is not None
+                else "Mixtape edit mode: keep ascending highlight segments with dynamic zooms/FX, overlays=[], subtitles=[].\n"
+            )
+            return (
+                f"You are the Senior TikTok Quality Critic reviewing a MIXTAPE EDIT plan for '{account.display_name}'.\n"
+                f"Source duration: {video_duration_sec:.2f}s | edit_style: edit | "
+                f"visual_theme_pool: {account.visual_theme_pool}\n"
+                f"{beat_note}"
+                f"{memory_block}\n\n"
+                "Inspect the draft JSON below and return a polished, strictly valid EditPlan JSON:\n"
+                "1. Ensure theme_id is inside the account's visual_theme_pool and respects differentiation.\n"
+                "2. Keep segments strictly ascending (monotonic), <= 12 segments, each >= 0.35s within [0, duration].\n"
+                "3. Return overlays: [] and subtitles: [] (mixtape edit mode has no burned text).\n"
+                "4. Strictly honor learned creator preferences and differentiation constraints.\n\n"
+                f"Draft EditPlan JSON:\n{draft_plan_json}\n"
+            )
+
         return (
-            f"You are the Senior TikTok Quality Critic reviewing a draft EditPlan for '{account.display_name}'.\n"
-            f"Source duration: {video_duration_sec:.2f}s | text_mode: {account.text_mode.value} | "
-            f"creative_mode: {account.creative_mode} | theme_override: {theme_override or 'auto'}\n"
-            f"Detected audio silences to trim around: {silence_str}\n"
-            f"{beat_note}"
+            f"You are the Senior TikTok Quality Critic reviewing a STANDARD EditPlan for '{account.display_name}'.\n"
+            f"Source duration: {video_duration_sec:.2f}s | edit_style: standard | "
+            f"visual_theme_pool: {account.visual_theme_pool}\n"
+            f"Detected audio silences to trim around (unless showing something visual): {silence_str}\n"
             f"{memory_block}\n\n"
             "Inspect the draft JSON below and return a polished, strictly valid EditPlan JSON:\n"
-            "1. Ensure the first 2 seconds hook immediately (trim any leading silence or dead air).\n"
-            "2. SPOKEN-ONLY SUBTITLES: Only keep subtitles where a person is actively speaking. "
+            "1. Keep only segments where someone is talking or visibly showing/demonstrating something.\n"
+            "2. Keep speed=1.0, crop_y_offset=0.0, effect='none', and overlays=[] on every segment.\n"
+            "3. SPOKEN-ONLY SUBTITLES: Only keep subtitles where a person is actively speaking. "
             "Remove ANY subtitle for music, lyrics, singing, humming, [music], ♪, or silent spans.\n"
-            "3. Keep subtitle cues punchy (<= 7 words per cue) and matching spoken dialogue.\n"
-            "4. Strictly honor learned creator preferences, avoid patterns, and differentiation constraints.\n"
-            "5. Keep valid timestamps within [0, duration]; do not invent unseen speech.\n\n"
+            "4. Keep subtitle cues punchy (<= 7 words per cue) and matching spoken dialogue.\n"
+            "5. Ensure theme_id is inside the account's visual_theme_pool and timestamps are within [0, duration].\n\n"
             f"Draft EditPlan JSON:\n{draft_plan_json}\n"
         )
 
@@ -495,11 +542,13 @@ class GeminiVideoAIProvider:
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> str:
+        style = "edit" if edit_style == "edit" else "standard"
         theme_rule = (
             f"Use exact theme_id '{theme_override}'."
             if theme_override
-            else f"Choose one theme_id from: {account.visual_theme_pool}."
+            else f"Choose the best theme_id from: {account.visual_theme_pool}."
         )
         diff_lines: list[str] = []
         if constraints:
@@ -513,96 +562,73 @@ class GeminiVideoAIProvider:
                 )
 
         diff_block = "\n".join(diff_lines) if diff_lines else "- No external negative constraints."
+        memory_block = f"\n{playbook_context.strip()}\n" if playbook_context.strip() else ""
+
+        if style == "edit":
+            beat_block = ""
+            if beat_analysis is not None:
+                beats_src = beat_analysis.all_beats or beat_analysis.post_drop_beats
+                beats_preview = ", ".join(f"{b:.2f}s" for b in beats_src[:20])
+                beat_block = (
+                    f"\n<MUSIC_BEAT_MAP>\n"
+                    f"Detected audio tempo ~{beat_analysis.bpm:.0f} BPM, main beat drop at {beat_analysis.beat_drop_sec:.2f}s.\n"
+                    f"Audio beat timestamps (output timeline): {beats_preview}\n"
+                    "CRITICAL MIXTAPE RULE: Make every visual cut land directly ON these audio beats! "
+                    "Jump forward chronologically across high-energy moments/actions in the source clip so each beat reveals a fresh shot.\n"
+                    "</MUSIC_BEAT_MAP>\n"
+                )
+            else:
+                beat_block = (
+                    "\n<BEAT_SYNC_GUIDANCE>\n"
+                    "Sync visual highlight cuts tightly to the rhythmic beats and energy peaks in the video's audio.\n"
+                    "</BEAT_SYNC_GUIDANCE>\n"
+                )
+            return (
+                f"You are the TikTok Mixtape Edit Director for '{account.display_name}'.\n"
+                f"Persona: {account.persona}\n"
+                f"Tone: {account.tone}\n"
+                f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
+                "Create a scroll-stopping, TikTok-style MIXTAPE EDIT where every visual cut matches the audio beats.\n"
+                f"{beat_block}{memory_block}\n"
+                "Mixtape Edit Rules:\n"
+                f"- {theme_rule}\n"
+                f"- Select 4 to 12 ascending (chronological) highlight segments within [0, {video_duration_sec:.2f}] "
+                "jumping cleanly across distinct visual actions/angles so every beat hits a crisp cut.\n"
+                "- Vary zoom_factor (1.05–1.48), crop_x_offset/crop_y_offset (-0.20 to 0.20), and tasteful FX "
+                "('none', 'vibrant_pop', 'cinematic_teal', 'dreamy_glow', 'warm_glow', 'bw_noir') on beat transitions.\n"
+                "- Keep speed between 0.85 and 1.35 (1.0 when natural).\n"
+                "- Return EMPTY lists for overlays ([]) and subtitles ([]).\n"
+                f"- Write a punchy native TikTok caption tailored to this persona and include 4-6 relevant hashtags inspired by {account.hashtag_pool}.\n"
+                f"Differentiation constraints:\n{diff_block}\n"
+            )
+
         silence_block = ""
         if silence_ranges:
             formatted = ", ".join(f"{s:.2f}s-{e:.2f}s" for s, e in silence_ranges[:20])
             silence_block = (
                 f"\n<DETECTED_SILENCES>\n"
-                f"Detected silent pauses in audio (cut these out cleanly unless intentionally holding tension): {formatted}\n"
+                f"Detected silent/quiet pauses in audio (trim these out UNLESS the person is visibly showing or demonstrating something important on screen): {formatted}\n"
                 f"</DETECTED_SILENCES>\n"
             )
-        beat_block = ""
-        if beat_analysis is not None:
-            beats_preview = ", ".join(f"{b:.2f}s" for b in beat_analysis.post_drop_beats[:16])
-            beat_block = (
-                f"\n<MUSIC_BEAT_MAP>\n"
-                f"Detected song beat drop / chorus entry at {beat_analysis.beat_drop_sec:.2f}s "
-                f"(~{beat_analysis.bpm:.0f} BPM).\n"
-                f"Post-drop beat cut timestamps (output timeline): {beats_preview}\n"
-                "CRITICAL VIRAL EDIT PACING: Keep the opening smooth and engaging BEFORE the beat drop "
-                f"({beat_analysis.beat_drop_sec:.2f}s), hit a decisive cut right ON the beat drop, "
-                "and match subsequent cuts/zooms/FX to the post-drop beat timestamps.\n"
-                "</MUSIC_BEAT_MAP>\n"
-            )
-        else:
-            beat_block = (
-                "\n<BEAT_DROP_CUT_GUIDANCE>\n"
-                "If the source clip has background music with a hook/chorus/beat drop, keep cuts smooth "
-                "before the drop and sync rapid rhythmic cuts to the beats only AFTER the beat drop.\n"
-                "</BEAT_DROP_CUT_GUIDANCE>\n"
-            )
         spoken_only_rule = (
-            "CRITICAL SPOKEN-ONLY SUBTITLES: Only generate subtitles when someone is actively speaking. "
+            "CRITICAL SPOKEN-ONLY SUBTITLES: Only generate subtitles when someone is actively speaking vocally. "
             "NEVER generate subtitles for background music, song lyrics, singing, humming, [music], ♪, "
-            "or silent/instrumental moments. If no one speaks in the video, return subtitles: []."
+            "or silent/instrumental moments. If no one speaks vocally in the video, return subtitles: []."
         )
-        memory_block = f"\n{playbook_context.strip()}\n" if playbook_context.strip() else ""
-
-        if account.creative_mode:
-            return (
-                f"You are the UNRESTRICTED Creative Director for '{account.display_name}'.\n"
-                f"Persona: {account.persona}\n"
-                f"Tone: {account.tone}\n"
-                f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
-                "You have COMPLETE, UNLIMITED CREATIVE FREEDOM to transform this raw clip into a scroll-stopping, "
-                "high-retention TikTok edit that feels crafted by a top-1% human video editor.\n"
-                f"{silence_block}{beat_block}{memory_block}\n"
-                "Creative Toolkit & Rules:\n"
-                f"- {theme_rule}\n"
-                f"- Nonlinear Storytelling: You are encouraged to re-order segments within [0, {video_duration_sec:.2f}]! "
-                "Start with a 1.5–3s cold-open climax/reaction hook from later in the clip if stronger, use rapid rhythm cuts "
-                "(matched to the beat after the beat drop), pattern interrupts, or dramatic punchline replays (keep total segments <= 10).\n"
-                "- Dynamic Framing & Camera Motion: Vary zoom_factor (1.0–1.65) and crop_x_offset / crop_y_offset (-0.25 to 0.25) "
-                "between cuts for energy and visual rhythm.\n"
-                "- Speed Ramps & Visual FX: Use speed (0.75 slow-mo emphasis up to 1.5 fast-forward montage, 1.0 normal) and "
-                "per-segment effect ('none', 'bw_noir', 'dreamy_glow', 'mirror', 'vibrant_pop', 'vintage_film', 'warm_glow', 'cinematic_teal') "
-                "tastefully on punchlines, transitions, or flashbacks to maximize retention without feeling random.\n"
-                "- Kinetic Overlays & Subtitles: Craft bold, punchy overlays using 'top_hook', 'center_impact', or 'lower_callout' "
-                "with source-video timestamps AND crisp bottom-screen spoken subtitles (3–6 words per cue).\n"
-                f"- {spoken_only_rule}\n"
-                "- Write an unforgettable, native TikTok caption and any relevant hashtags (no restrictions).\n"
-                f"Differentiation constraints:\n{diff_block}\n"
-            )
-
-        if account.text_mode == TextMode.CAPTION_ONLY:
-            text_rule = (
-                "CRITICAL: text_mode is 'caption_only'. Return EMPTY lists for overlays ([]) and subtitles ([]). "
-                "Do NOT generate any on-screen text or subtitles."
-            )
-        elif account.text_mode == TextMode.SUBTITLES_ONLY:
-            text_rule = (
-                "CRITICAL: text_mode is 'subtitles_only'. Return an EMPTY list for overlays ([]). "
-                f"{spoken_only_rule} Generate accurate bottom-of-video spoken subtitles in short 3-6 word chunks "
-                "using source-video timestamps."
-            )
-        else:
-            text_rule = (
-                "text_mode is 'overlays_and_subtitles'. Generate punchy top-screen hook overlays "
-                f"AND {spoken_only_rule} using source-video timestamps."
-            )
-
         return (
             f"You are the dedicated TikTok video editing director for '{account.display_name}'.\n"
             f"Persona: {account.persona}\n"
             f"Tone: {account.tone}\n"
             f"Cutting style: {account.cutting_style} | Framing bias: {account.framing_bias}\n"
             f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
-            f"{silence_block}{beat_block}{memory_block}\n"
-            f"Rules:\n"
-            f"- Trim dead air, stumbles, awkward pauses, and bad takes into clean ascending jump-cut segments within [0, {video_duration_sec:.2f}].\n"
-            f"- Keep speed=1.0, crop_y_offset=0.0, and effect='none' on every segment.\n"
+            f"{silence_block}{memory_block}\n"
+            "Standard Edit Rules:\n"
+            f"- Cut the clip strictly to moments where someone is actively talking OR visibly showing/demonstrating something on screen within [0, {video_duration_sec:.2f}]. "
+            "Remove dead air, awkward pauses, and empty footage in ascending chronological segments.\n"
+            "- Keep speed=1.0, crop_y_offset=0.0, and effect='none' on every segment.\n"
             f"- {theme_rule}\n"
-            f"- {text_rule}\n"
+            "- Return an EMPTY list for overlays ([]).\n"
+            f"- {spoken_only_rule} Generate accurate bottom-of-video spoken subtitles in short 3-6 word chunks using source-video timestamps.\n"
             f"- Write a compelling TikTok post caption tailored to this account's persona and include 4-6 relevant hashtags inspired by {account.hashtag_pool}.\n"
             f"Differentiation constraints:\n{diff_block}\n"
         )

@@ -83,7 +83,7 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.subtitles, [])
 
     async def test_subtitles_only_agents_keep_bottom_subtitles_and_strip_overlays(self) -> None:
-        for acc_id in ("face_a", "account_c"):
+        for acc_id in ("face_a", "face_b", "account_c"):
             agent = AccountAgent(
                 profile=self.accounts_cfg.get(acc_id),
                 ai_provider=CollidingMockAIProvider(),
@@ -91,66 +91,71 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
             plan = await agent.generate_plan(
                 video_path=Path("clip.mp4"),
                 video_duration_sec=18.0,
+                edit_style="standard",
             )
+            self.assertEqual(plan.edit_style, "standard")
             self.assertEqual(plan.overlays, [])
             self.assertGreater(len(plan.subtitles), 0)
 
-    async def test_quantum_carrot_creative_mode_unrestricted(self) -> None:
-        class CreativeColdOpenProvider:
+    async def test_edit_mode_monotonic_mixtape_and_no_subtitles(self) -> None:
+        class MixtapeProvider:
             async def plan_edit(self, **kwargs):
                 return EditPlan(
                     account_id="face_b",
                     theme_id="neon_highlight",
                     segments=[
                         VideoSegment(
-                            start_sec=11.0,
-                            end_sec=13.5,
-                            zoom_factor=1.45,
-                            crop_x_offset=0.1,
-                            crop_y_offset=-0.1,
-                            speed=1.2,
-                            effect="vibrant_pop",
-                            reason="Cold open hook",
-                        ),
-                        VideoSegment(
                             start_sec=0.0,
-                            end_sec=6.0,
-                            zoom_factor=1.05,
-                            speed=1.0,
-                            effect="none",
-                            reason="Setup",
+                            end_sec=3.0,
+                            zoom_factor=1.25,
+                            crop_x_offset=0.05,
+                            crop_y_offset=-0.04,
+                            speed=1.1,
+                            effect="vibrant_pop",
+                            reason="Mixtape cut 1",
                         ),
                         VideoSegment(
-                            start_sec=6.0,
-                            end_sec=11.0,
-                            zoom_factor=1.35,
-                            speed=0.85,
+                            start_sec=5.0,
+                            end_sec=9.0,
+                            zoom_factor=1.15,
+                            speed=1.0,
+                            effect="cinematic_teal",
+                            reason="Mixtape cut 2",
+                        ),
+                        VideoSegment(
+                            start_sec=10.5,
+                            end_sec=14.0,
+                            zoom_factor=1.32,
+                            speed=0.95,
                             effect="bw_noir",
-                            reason="Pattern interrupt",
+                            reason="Mixtape cut 3",
                         ),
                     ],
-                    overlays=[
-                        TextOverlayCue(start_sec=11.0, end_sec=13.0, text="HOOK", position="top_hook"),
-                        TextOverlayCue(start_sec=6.5, end_sec=9.0, text="TWIST", position="center_impact"),
-                    ],
-                    subtitles=[SubtitleCue(start_sec=0.5, end_sec=3.0, text="Watch what happens next.")],
-                    caption="Unrestricted creative edit",
-                    hashtags=["#one", "#two", "#three", "#four", "#five", "#six", "#seven"],
+                    overlays=[TextOverlayCue(start_sec=0.0, end_sec=2.0, text="HOOK", position="top_hook")],
+                    subtitles=[SubtitleCue(start_sec=0.5, end_sec=3.0, text="Should be stripped")],
+                    caption="Mixtape beat edit",
+                    hashtags=["#fyp", "#edit", "#viral"],
+                    edit_style="edit",
                 )
 
         agent = AccountAgent(
             profile=self.accounts_cfg.get("face_b"),
-            ai_provider=CreativeColdOpenProvider(),
+            ai_provider=MixtapeProvider(),
         )
-        plan = await agent.generate_plan(video_path=Path("clip.mp4"), video_duration_sec=15.0)
+        plan = await agent.generate_plan(
+            video_path=Path("clip.mp4"),
+            video_duration_sec=15.0,
+            edit_style="edit",
+        )
+        self.assertEqual(plan.edit_style, "edit")
         self.assertEqual(plan.theme_id, "neon_highlight")
-        # Nonlinear cold-open segment order preserved (11.0 before 0.0)
-        self.assertEqual(plan.segments[0].start_sec, 11.0)
-        self.assertEqual(plan.segments[1].start_sec, 0.0)
-        self.assertAlmostEqual(plan.segments[0].speed, 1.2)
+        self.assertEqual(plan.overlays, [])
+        self.assertEqual(plan.subtitles, [])
+        self.assertEqual(len(plan.segments), 3)
+        self.assertAlmostEqual(plan.segments[0].speed, 1.1)
         self.assertEqual(plan.segments[2].effect, "bw_noir")
-        self.assertEqual(plan.overlays[1].position, "center_impact")
-        self.assertEqual(len(plan.hashtags), 7)
+        for idx in range(1, len(plan.segments)):
+            self.assertGreaterEqual(plan.segments[idx].start_sec, plan.segments[idx - 1].end_sec)
 
     async def test_orchestrator_enforces_full_differentiation_on_paired_accounts(self) -> None:
         orchestrator = AgentOrchestrator(
@@ -213,18 +218,18 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_c.account_id, "account_c")
         self.assertEqual(plan_b.account_id, "face_b")
 
-        # Paired accounts keep distinct themes, 0% hashtag overlap, and bottom subtitles only
-        self.assertNotEqual(plan_a.theme_id, plan_c.theme_id)
-        self.assertEqual({t.lower() for t in plan_a.hashtags} & {t.lower() for t in plan_c.hashtags}, set())
-        self.assertEqual(plan_a.overlays, [])
-        self.assertGreater(len(plan_a.subtitles), 0)
-        self.assertEqual(plan_c.overlays, [])
-        self.assertGreater(len(plan_c.subtitles), 0)
-
-        # Quantum Carrot (face_b) retains unrestricted creative edits + overlays + subtitles
-        self.assertGreater(len(plan_b.overlays), 0)
-        self.assertGreater(len(plan_b.subtitles), 0)
-        self.assertGreater(plan_b.segments[0].start_sec, plan_b.segments[1].start_sec)
+        # All 3 accounts keep distinct themes, 0% hashtag overlap, and bottom subtitles only in Standard mode
+        self.assertEqual(len({plan_a.theme_id, plan_c.theme_id, plan_b.theme_id}), 3)
+        tags_a = {t.lower() for t in plan_a.hashtags}
+        tags_c = {t.lower() for t in plan_c.hashtags}
+        tags_b = {t.lower() for t in plan_b.hashtags}
+        self.assertEqual(tags_a & tags_c, set())
+        self.assertEqual(tags_a & tags_b, set())
+        self.assertEqual(tags_c & tags_b, set())
+        for pl in (plan_a, plan_c, plan_b):
+            self.assertEqual(pl.edit_style, "standard")
+            self.assertEqual(pl.overlays, [])
+            self.assertGreater(len(pl.subtitles), 0)
 
         # 3-way stagger: 0h / +3h / +6h
         dt_a = datetime.fromisoformat(sched_a)
@@ -337,33 +342,40 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
                 val = 0.85 * kick + pad
             samples[i] = max(-32767, min(32767, int(val * 32767)))
 
-        analysis = analyze_pcm_beats(samples.tobytes(), sample_rate=sr, min_cut_interval_sec=0.65)
+        analysis = analyze_pcm_beats(
+            samples.tobytes(),
+            sample_rate=sr,
+            min_cut_interval_sec=0.55,
+            target_duration_sec=10.0,
+        )
         self.assertIsNotNone(analysis)
         assert analysis is not None
         self.assertGreaterEqual(analysis.beat_drop_sec, 3.5)
         self.assertLessEqual(analysis.beat_drop_sec, 4.5)
         self.assertGreaterEqual(len(analysis.post_drop_beats), 4)
+        self.assertGreaterEqual(len(analysis.all_beats), 4)
         for b in analysis.post_drop_beats:
             self.assertGreaterEqual(b, analysis.beat_drop_sec)
 
-        # Verify all 3 agents keep pre-drop smooth and match cuts to beats after beat_drop_sec
+        # Verify all 3 agents produce monotonic beat-aligned mixtape cuts in Edit mode
         base_seg = [VideoSegment(start_sec=0.0, end_sec=10.0, zoom_factor=1.02)]
-        for acc_id, creative in (("face_a", False), ("account_c", False), ("face_b", True)):
+        for acc_id in ("face_a", "account_c", "face_b"):
             aligned = align_segments_to_beat_drop(
                 base_seg,
                 analysis,
-                creative_mode=creative,
+                creative_mode=True,
                 account_id=acc_id,
+                video_duration_sec=10.0,
             )
             self.assertGreater(len(aligned), 2)
             self.assertEqual(aligned[0].start_sec, 0.0)
-            self.assertAlmostEqual(aligned[0].end_sec, analysis.beat_drop_sec, places=2)
-            self.assertAlmostEqual(aligned[1].start_sec, analysis.beat_drop_sec, places=2)
-            self.assertEqual(aligned[1].reason, "Beat drop hit")
+            for idx in range(1, len(aligned)):
+                self.assertGreaterEqual(aligned[idx].start_sec, aligned[idx - 1].end_sec)
+            self.assertTrue(any("Beat" in s.reason for s in aligned))
 
-        # Verify prompt injects beat map + spoken-only subtitle rule
+        # Verify edit prompt injects beat map and standard prompt injects spoken-only rule
         provider = GeminiVideoAIProvider(api_key="k", enable_critic=False)
-        prompt = provider._build_prompt(
+        edit_prompt = provider._build_prompt(
             video_duration_sec=10.0,
             account=self.accounts_cfg.get("face_a"),
             theme_override=None,
@@ -373,11 +385,23 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
                 post_drop_beats=[4.0, 4.75, 5.5, 6.25],
                 bpm=80.0,
                 duration_sec=10.0,
+                all_beats=[1.0, 2.5, 4.0, 4.75, 5.5, 6.25],
             ),
+            edit_style="edit",
         )
-        self.assertIn("<MUSIC_BEAT_MAP>", prompt)
-        self.assertIn("4.00s", prompt)
-        self.assertIn("SPOKEN-ONLY SUBTITLES", prompt)
+        self.assertIn("<MUSIC_BEAT_MAP>", edit_prompt)
+        self.assertIn("4.00s", edit_prompt)
+        self.assertIn("MIXTAPE", edit_prompt)
+
+        std_prompt = provider._build_prompt(
+            video_duration_sec=10.0,
+            account=self.accounts_cfg.get("face_a"),
+            theme_override=None,
+            constraints=None,
+            edit_style="standard",
+        )
+        self.assertIn("SPOKEN-ONLY SUBTITLES", std_prompt)
+        self.assertNotIn("<MUSIC_BEAT_MAP>", std_prompt)
 
 
 if __name__ == "__main__":

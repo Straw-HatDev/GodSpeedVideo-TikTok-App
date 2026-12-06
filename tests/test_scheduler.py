@@ -12,7 +12,7 @@ from tiktok_workflow.config import load_accounts_config
 from tiktok_workflow.models import JobStatus, OAuthTokenRecord, PublishTarget, VideoJob, utc_now
 from tiktok_workflow.scheduler import DraftScheduler, format_inbox_ready_notification
 from tiktok_workflow.storage import WorkflowStorage
-from tiktok_workflow.tiktok_client import HttpResponse, TikTokClient
+from tiktok_workflow.tiktok_client import HttpResponse, TikTokAPIError, TikTokClient
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -254,28 +254,28 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
-    async def test_scheduler_retries_then_marks_failed(self) -> None:
+    async def test_scheduler_auth_error_fails_fast_and_transient_error_retries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             storage = WorkflowStorage(Path(tmp) / "workflow.db")
             try:
                 cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
                 now = utc_now()
-                # Missing OAuth token triggers TikTokAuthError during upload
+                # Missing OAuth token triggers TikTokAuthError -> fail fast immediately with OAuth URL
                 rendered_file = Path(tmp) / "rendered_b.mp4"
                 rendered_file.write_bytes(b"mp4bytes")
 
                 job = VideoJob(
-                    job_id="job_fail",
+                    job_id="job_fail_auth",
                     batch_id="b2",
                     chat_id=999,
                     user_id=888,
                     account_id="face_b",
                     source_video_path="raw.mp4",
                     rendered_video_path=str(rendered_file),
-                    theme_id="cool_editorial",
+                    theme_id="bold_pop",
                     edit_plan_json="{}",
-                    caption="Test fail",
-                    hashtags=["#hottake"],
+                    caption="Test auth fail",
+                    hashtags=["#fyp"],
                     status=JobStatus.APPROVED,
                     scheduled_at=(now - timedelta(seconds=5)).isoformat(),
                 )
@@ -299,20 +299,176 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                     tiktok_client=client,
                     notify_callback=notify,
                     max_retries=2,
+                    public_base_url="https://bot.example.com",
                 )
 
-                # Attempt 1: stays APPROVED with retry_count == 1
+                res_auth = await scheduler.run_once(now=now)
+                self.assertEqual(res_auth[0].status, JobStatus.FAILED)
+                self.assertEqual(res_auth[0].retry_count, 1)
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("Failed", alerts[0])
+                self.assertIn("https://bot.example.com/auth/tiktok/start/face_b", alerts[0])
+
+                # Transient TikTokAPIError (HTTP 500) retries up to max_retries then marks FAILED
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="face_a",
+                        open_id="open_a",
+                        access_token="act_ok",
+                        refresh_token="rft_ok",
+                        expires_at=(now + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(now + timedelta(days=30)).isoformat(),
+                        scope="video.upload",
+                    )
+                )
+                rendered_a = Path(tmp) / "rendered_a.mp4"
+                rendered_a.write_bytes(b"mp4bytes")
+                job_api = VideoJob(
+                    job_id="job_fail_api",
+                    batch_id="b3",
+                    chat_id=999,
+                    user_id=888,
+                    account_id="face_a",
+                    source_video_path="raw_a.mp4",
+                    rendered_video_path=str(rendered_a),
+                    theme_id="warm_cinematic",
+                    edit_plan_json="{}",
+                    caption="Test transient fail",
+                    hashtags=["#storytime"],
+                    status=JobStatus.APPROVED,
+                    scheduled_at=(now - timedelta(seconds=5)).isoformat(),
+                )
+                storage.save_job(job_api)
+
+                err_transport = ScriptedTransport(
+                    [
+                        HttpResponse(
+                            status_code=500,
+                            body=json.dumps({"error": {"code": "internal_error", "message": "Temporary"}}).encode(),
+                        ),
+                        HttpResponse(
+                            status_code=500,
+                            body=json.dumps({"error": {"code": "internal_error", "message": "Temporary"}}).encode(),
+                        ),
+                    ]
+                )
+                scheduler.tiktok_client = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=err_transport,
+                )
+
+                alerts.clear()
                 res1 = await scheduler.run_once(now=now)
                 self.assertEqual(res1[0].status, JobStatus.APPROVED)
                 self.assertEqual(res1[0].retry_count, 1)
                 self.assertEqual(alerts, [])
 
-                # Attempt 2 (after backoff window): permanently FAILED + alert sent
                 res2 = await scheduler.run_once(now=now + timedelta(minutes=10))
                 self.assertEqual(res2[0].status, JobStatus.FAILED)
                 self.assertEqual(res2[0].retry_count, 2)
                 self.assertEqual(len(alerts), 1)
                 self.assertIn("Failed", alerts[0])
+            finally:
+                storage.close()
+
+    async def test_direct_without_publish_scope_falls_back_to_inbox_and_lock_prevents_double_run(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                now = utc_now()
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="account_c",
+                        open_id="open_c",
+                        access_token="act_up",
+                        refresh_token="rft_up",
+                        expires_at=(now + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(now + timedelta(days=30)).isoformat(),
+                        scope="video.upload",  # no video.publish
+                    )
+                )
+                rendered = Path(tmp) / "c.mp4"
+                rendered.write_bytes(b"mp4bytes")
+                job = VideoJob(
+                    job_id="job_fb_1",
+                    batch_id="b_fb",
+                    chat_id=321,
+                    user_id=654,
+                    account_id="account_c",
+                    source_video_path="raw_c.mp4",
+                    rendered_video_path=str(rendered),
+                    theme_id="cool_editorial",
+                    edit_plan_json="{}",
+                    caption="Fallback test",
+                    hashtags=["#tech"],
+                    status=JobStatus.APPROVED,
+                    scheduled_at=(now - timedelta(seconds=5)).isoformat(),
+                    publish_target=PublishTarget.DIRECT,
+                    edit_style="edit",
+                )
+                storage.save_job(job)
+
+                transport = ScriptedTransport(
+                    [
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"publish_id": "pub_inbox_fb", "upload_url": "https://up.example/fb"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(status_code=201, body=b""),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "SEND_TO_USER_INBOX"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                    ]
+                )
+                client = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=transport,
+                    poll_interval_sec=0.01,
+                )
+                notes: list[str] = []
+
+                async def notify(chat_id: int, text: str) -> None:
+                    notes.append(text)
+
+                scheduler = DraftScheduler(
+                    storage=storage,
+                    accounts_config=cfg,
+                    tiktok_client=client,
+                    notify_callback=notify,
+                    public_base_url="https://bot.example.com",
+                )
+
+                r1, r2 = await asyncio.gather(
+                    scheduler.run_once(now=now),
+                    scheduler.run_once(now=now),
+                )
+                total_processed = r1 + r2
+                self.assertEqual(len(total_processed), 1)
+                self.assertEqual(total_processed[0].status, JobStatus.SENT_TO_INBOX)
+                self.assertEqual(total_processed[0].publish_id, "pub_inbox_fb")
+                self.assertEqual(len(notes), 1)
+                self.assertIn("lacks 'video.publish'", notes[0])
+                self.assertIn("https://bot.example.com/auth/tiktok/start/account_c", notes[0])
             finally:
                 storage.close()
 

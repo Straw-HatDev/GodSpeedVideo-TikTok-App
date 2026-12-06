@@ -96,17 +96,27 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Both (SimulaCode & StrawHat-dev)", menu1_texts)
                 self.assertIn("SimulaCode", menu1_texts)
                 self.assertIn("StrawHat-dev", menu1_texts)
-                self.assertIn("Quantum Carrot (Unlimited Creative)", menu1_texts)
+                self.assertIn("Quantum Carrot", menu1_texts)
+                self.assertNotIn("Quantum Carrot (Unlimited Creative)", menu1_texts)
                 for row in menu1.buttons:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
-                # Step 2: Select Both (SimulaCode & StrawHat-dev)
+                # Step 2: Select Both (SimulaCode & StrawHat-dev) -> opens Standard vs Edit menu (no theme picker!)
                 menu2 = await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
-                self.assertIn("SimulaCode & StrawHat-dev", menu2.text)
+                self.assertIn("SimulaCode, StrawHat-dev", menu2.text)
+                self.assertIn("automatically pick the best visual theme", menu2.text)
+                style_cbs = [btn.callback_data for row in menu2.buttons for btn in row]
+                self.assertEqual(
+                    style_cbs,
+                    [f"style:{session.session_id}:standard", f"style:{session.session_id}:edit"],
+                )
+                for row in menu2.buttons:
+                    for btn in row:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
-                # Step 3: Pick AI Auto-Pick Theme -> opens Music section
-                menu_music = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                # Step 3: Pick Standard -> opens Music section directly
+                menu_music = await engine.handle_callback(f"style:{session.session_id}:standard", render=False)
                 self.assertIn("Background Music", menu_music.text)
                 for row in menu_music.buttons:
                     for btn in row:
@@ -166,16 +176,12 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(storage.get_job(job_a.job_id).hashtags, ["#newtag", "#story"])
                 self.assertTrue(updated_review.should_send_previews)
 
-                # Step 6: Change theme for Face B
-                job_b = review.jobs[1]
-                retheme_res = await engine.handle_callback(
-                    f"setthm:{session.session_id}:{job_b.job_id}:moody_contrast",
-                    render=False,
-                )
-                self.assertEqual(storage.get_job(job_b.job_id).theme_id, "moody_contrast")
-                self.assertEqual(len(retheme_res.jobs), 2)
+                # Verify review has no Change Theme button and warns when OAuth isn't connected
+                review_cbs = [btn.callback_data for row in review.buttons for btn in row]
+                self.assertNotIn(f"rev:{session.session_id}:retheme", review_cbs)
+                self.assertIn("TikTok not connected", review.text)
 
-                # Step 7: Approve & Schedule
+                # Step 6: Approve & Schedule
                 final_res = await engine.handle_callback(
                     f"rev:{session.session_id}:approve",
                     render=False,
@@ -210,11 +216,11 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     source_video_path=Path(tmp) / "phone.mp4",
                     video_duration_sec=20.0,
                 )
-                theme_menu = await engine.handle_callback(f"acct:{session.session_id}:all_accounts", render=False)
-                self.assertIn("All 3 Accounts", theme_menu.text)
+                style_menu = await engine.handle_callback(f"acct:{session.session_id}:all_accounts", render=False)
+                self.assertIn("SimulaCode, StrawHat-dev, Quantum Carrot", style_menu.text)
 
-                music_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
-                self.assertIn("Background Music", music_menu.text)
+                music_menu = await engine.handle_callback(f"style:{session.session_id}:edit", render=False)
+                self.assertIn("Mixtape Soundtrack", music_menu.text)
 
                 sched_menu = await engine.handle_callback(f"mus:{session.session_id}:none", render=False)
                 self.assertIn("Where and when should this be posted?", sched_menu.text)
@@ -229,6 +235,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 # Immediate direct post runs straight away across all 3 accounts (no 3h stagger)
                 for j in review.jobs:
                     self.assertEqual(j.publish_target, PublishTarget.DIRECT)
+                    self.assertEqual(j.edit_style, "edit")
                     self.assertEqual(j.scheduled_at, fixed_now.isoformat())
 
                 final_res = await engine.handle_callback(f"rev:{session.session_id}:approve", render=False)
@@ -244,7 +251,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     video_duration_sec=18.0,
                 )
                 await engine.handle_callback(f"acct:{sess_draft.session_id}:both_faces", render=False)
-                await engine.handle_callback(f"theme:{sess_draft.session_id}:auto", render=False)
+                await engine.handle_callback(f"style:{sess_draft.session_id}:standard", render=False)
                 await engine.handle_callback(f"mus:{sess_draft.session_id}:none", render=False)
                 draft_review = await engine.handle_callback(
                     f"sched:{sess_draft.session_id}:draft",
@@ -253,6 +260,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 )
                 for j in draft_review.jobs:
                     self.assertEqual(j.publish_target, PublishTarget.DRAFT)
+                    self.assertEqual(j.edit_style, "standard")
                     self.assertEqual(j.scheduled_at, fixed_now.isoformat())
 
                 sess_8h, _ = engine.start_video_session(
@@ -262,7 +270,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     video_duration_sec=18.0,
                 )
                 await engine.handle_callback(f"acct:{sess_8h.session_id}:face_a", render=False)
-                await engine.handle_callback(f"theme:{sess_8h.session_id}:auto", render=False)
+                await engine.handle_callback(f"style:{sess_8h.session_id}:standard", render=False)
                 await engine.handle_callback(f"mus:{sess_8h.session_id}:none", render=False)
                 review_8h = await engine.handle_callback(
                     f"sched:{sess_8h.session_id}:direct_8h",
@@ -332,7 +340,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     video_duration_sec=18.0,
                 )
                 await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
-                music_menu = await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                music_menu = await engine.handle_callback(f"style:{session.session_id}:standard", render=False)
                 for row in music_menu.buttons:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
@@ -440,7 +448,7 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     video_duration_sec=16.0,
                 )
                 await engine.handle_callback(f"acct:{session.session_id}:face_a", render=False)
-                await engine.handle_callback(f"theme:{session.session_id}:auto", render=False)
+                await engine.handle_callback(f"style:{session.session_id}:standard", render=False)
                 prompt = await engine.handle_callback(f"mus:{session.session_id}:upload", render=False)
                 self.assertIn("Send an audio file", prompt.text)
 

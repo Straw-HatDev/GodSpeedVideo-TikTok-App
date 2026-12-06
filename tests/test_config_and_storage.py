@@ -8,7 +8,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 
-from tiktok_workflow.config import load_accounts_config
+from tiktok_workflow.config import AppSettings, load_accounts_config
 from tiktok_workflow.models import (
     JobStatus,
     OAuthTokenRecord,
@@ -40,14 +40,26 @@ class ConfigAndStorageTests(unittest.TestCase):
         self.assertFalse(cfg.get("account_c").creative_mode)
 
         self.assertEqual(cfg.get("face_b").short_label, "Quantum Carrot")
-        self.assertEqual(cfg.get("face_b").text_mode, TextMode.OVERLAYS_AND_SUBTITLES)
-        self.assertTrue(cfg.get("face_b").creative_mode)
-        self.assertEqual(len(cfg.get("face_b").visual_theme_pool), 9)
+        self.assertEqual(cfg.get("face_b").text_mode, TextMode.SUBTITLES_ONLY)
+        self.assertFalse(cfg.get("face_b").creative_mode)
+        self.assertEqual(len(cfg.get("face_b").visual_theme_pool), 3)
 
-        # Ensure SimulaCode (face_a) and StrawHat-dev (account_c) visual theme pools do not overlap
+        # Ensure all 3 accounts have disjoint visual theme pools
         pool_a = set(cfg.get("face_a").visual_theme_pool)
+        pool_b = set(cfg.get("face_b").visual_theme_pool)
         pool_c = set(cfg.get("account_c").visual_theme_pool)
         self.assertEqual(pool_a & pool_c, set())
+        self.assertEqual(pool_a & pool_b, set())
+        self.assertEqual(pool_b & pool_c, set())
+
+    def test_uniform_per_account_directories_created(self) -> None:
+        cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = AppSettings(data_dir=Path(tmp), accounts_config=cfg)
+            settings.ensure_directories()
+            for acc_id in ("face_a", "face_b", "account_c"):
+                self.assertTrue((Path(tmp) / "rendered" / acc_id).is_dir())
+                self.assertEqual(settings.account_rendered_dir(acc_id), Path(tmp) / "rendered" / acc_id)
 
     def test_invalid_default_theme_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +278,7 @@ class ConfigAndStorageTests(unittest.TestCase):
                     chat_id=10,
                     user_id=20,
                     source_video_path="/tmp/in.mp4",
+                    edit_style="edit",
                     selected_music_path="/tmp/music/lofi.mp3",
                     state=SessionStep.SELECT_MUSIC,
                 )
@@ -274,6 +287,7 @@ class ConfigAndStorageTests(unittest.TestCase):
                 self.assertIsNotNone(loaded_sess)
                 assert loaded_sess is not None
                 self.assertEqual(loaded_sess.selected_music_path, "/tmp/music/lofi.mp3")
+                self.assertEqual(loaded_sess.edit_style, "edit")
 
                 job = VideoJob(
                     job_id="job_mig",
@@ -291,6 +305,7 @@ class ConfigAndStorageTests(unittest.TestCase):
                     scheduled_at=utc_now().isoformat(),
                     music_path="/tmp/music/lofi.mp3",
                     publish_target=PublishTarget.DIRECT,
+                    edit_style="edit",
                 )
                 storage.save_job(job)
                 loaded_job = storage.get_job("job_mig")
@@ -298,6 +313,7 @@ class ConfigAndStorageTests(unittest.TestCase):
                 assert loaded_job is not None
                 self.assertEqual(loaded_job.music_path, "/tmp/music/lofi.mp3")
                 self.assertEqual(loaded_job.publish_target, PublishTarget.DIRECT)
+                self.assertEqual(loaded_job.edit_style, "edit")
             finally:
                 storage.close()
 

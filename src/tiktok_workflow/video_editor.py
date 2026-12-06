@@ -113,30 +113,52 @@ def append_audio_mix_filters(
     music_path: str | Path | None,
     music_input_idx: int,
     total_out_sec: float,
+    edit_style: str = "standard",
 ) -> None:
-    """Append FFmpeg audio mixing filters (vocal boost + noise muffle + ducked music or raw voice)."""
+    """Append FFmpeg audio mixing filters with 44.1kHz resampling and balanced ducking."""
     fade_dur = min(1.0, total_out_sec * 0.2)
     fade_start = max(0.0, total_out_sec - fade_dur)
     music_trim_sec = total_out_sec + 0.5
     has_music = music_path is not None
 
-    if has_music and has_audio:
-        # Highlight vocals while muffling background noise, then duck music underneath.
+    if has_music and has_audio and edit_style == "edit":
+        # TikTok mixtape edit: music is the primary soundtrack, subtle source texture underneath.
         filter_parts.append(
-            "[a_cat]highpass=f=90,lowpass=f=12000,afftdn=nf=-25:tn=1,"
-            "equalizer=f=300:t=q:w=1.0:g=-2,equalizer=f=3000:t=q:w=1.2:g=3.5,"
-            "acompressor=threshold=-20dB:ratio=3:attack=8:release=120:makeup=2,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11,asplit=2[voice_mix][voice_sc]"
+            f"[{music_input_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,atrim=duration={total_out_sec:.3f},asetpts=PTS-STARTPTS,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11,"
+            "aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"volume=0.92,afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[music_main]"
         )
         filter_parts.append(
-            f"[{music_input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-            f"atrim=0:{music_trim_sec:.3f},asetpts=PTS-STARTPTS,"
-            "highpass=f=40,equalizer=f=2800:t=q:w=1.0:g=-3,volume=0.22,"
+            "[a_cat]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            "highpass=f=120,volume=0.18[orig_subtle]"
+        )
+        filter_parts.append(
+            "[music_main][orig_subtle]amix=inputs=2:duration=first:"
+            "dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+        )
+    elif has_music and has_audio:
+        # Standard mode: highlight spoken vocals, normalize music, and gently duck underneath.
+        filter_parts.append(
+            "[a_cat]highpass=f=85,lowpass=f=12000,afftdn=nf=-22:tn=1,"
+            "equalizer=f=300:t=q:w=1.0:g=-2,equalizer=f=3000:t=q:w=1.2:g=3.0,"
+            "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120:makeup=2,"
+            "loudnorm=I=-14:TP=-1.5:LRA=11,"
+            "aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            "asplit=2[voice_mix][voice_sc]"
+        )
+        filter_parts.append(
+            f"[{music_input_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,atrim=duration={music_trim_sec:.3f},asetpts=PTS-STARTPTS,"
+            "loudnorm=I=-16:TP=-2.0:LRA=11,"
+            "aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            "highpass=f=45,equalizer=f=2800:t=q:w=1.0:g=-2,volume=0.38,"
             f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[music_bed]"
         )
         filter_parts.append(
-            "[music_bed][voice_sc]sidechaincompress=threshold=0.03:ratio=6:"
-            "attack=20:release=250:makeup=1[music_ducked]"
+            "[music_bed][voice_sc]sidechaincompress=threshold=0.10:ratio=2.2:"
+            "attack=25:release=250:makeup=1[music_ducked]"
         )
         filter_parts.append(
             "[voice_mix][music_ducked]amix=inputs=2:duration=first:"
@@ -144,15 +166,18 @@ def append_audio_mix_filters(
         )
     elif has_music and not has_audio:
         filter_parts.append(
-            f"[{music_input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-            f"atrim=0:{total_out_sec:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f},"
-            "loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+            f"[{music_input_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,atrim=duration={total_out_sec:.3f},asetpts=PTS-STARTPTS,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,"
+            "aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[aout]"
         )
     elif has_audio:
-        # Preserve original voice audio (user picks trending music manually in TikTok Drafts),
-        # loudness-normalized to -14 LUFS for consistent playback.
-        filter_parts.append("[a_cat]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+        # Preserve original voice audio loudness-normalized to -14 LUFS at 44.1 kHz.
+        filter_parts.append(
+            "[a_cat]loudnorm=I=-14:TP=-1.5:LRA=11,"
+            "aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo[aout]"
+        )
 
 
 def build_ffmpeg_command(
@@ -202,12 +227,15 @@ def build_ffmpeg_command(
     else:
         filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[v_cat]")
 
-    # Apply theme look + optional burned-in ASS overlays/subtitles.
+    # Apply theme look + optional burned-in ASS subtitles (skipped in mixtape edit mode).
     video_post = list(preset.to_ffmpeg_filters())
     allow_burned_text = (
-        account_profile is None
-        or account_profile.text_mode
-        in (TextMode.SUBTITLES_ONLY, TextMode.OVERLAYS_AND_SUBTITLES)
+        edit_plan.edit_style != "edit"
+        and (
+            account_profile is None
+            or account_profile.text_mode
+            in (TextMode.SUBTITLES_ONLY, TextMode.OVERLAYS_AND_SUBTITLES)
+        )
     )
     if allow_burned_text and ass_path is not None:
         escaped_ass = escape_ffmpeg_filter_path(ass_path)
@@ -227,6 +255,7 @@ def build_ffmpeg_command(
         music_path=music_path,
         music_input_idx=music_input_idx,
         total_out_sec=total_out_sec,
+        edit_style=edit_plan.edit_style,
     )
 
     filter_complex = ";".join(filter_parts)
@@ -386,16 +415,12 @@ def prepare_ass_file(
     *,
     has_audio: bool = True,
 ) -> Path | None:
-    """Write .ass overlays/subtitles respecting account text_mode and spoken-audio presence."""
-    if account_profile.text_mode == TextMode.CAPTION_ONLY:
+    """Write .ass bottom spoken subtitles with yellow word highlight for Standard mode."""
+    if edit_plan.edit_style == "edit" or account_profile.text_mode == TextMode.CAPTION_ONLY:
         return None
-    overlays = (
-        edit_plan.overlays
-        if account_profile.text_mode == TextMode.OVERLAYS_AND_SUBTITLES
-        else []
-    )
+    overlays: list = []
     subtitles = edit_plan.subtitles if has_audio else []
-    if not overlays and not subtitles:
+    if not subtitles:
         return None
 
     mapped_overlays, mapped_subtitles = remap_cues_to_segments(
@@ -403,11 +428,14 @@ def prepare_ass_file(
         subtitles,
         edit_plan.segments,
     )
+    if not mapped_subtitles:
+        return None
+
     ass_text = generate_ass_subtitles(
         mapped_overlays,
         mapped_subtitles,
         theme=theme,
-        highlight_words=account_profile.creative_mode,
+        highlight_words=True,
     )
     target = Path(ass_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +470,16 @@ async def render_video(
             music_file = cand
         else:
             logger.warning("Configured music file not found at %s; rendering without music", cand)
+
+    logger.info(
+        "Rendering video: account=%s edit_style=%s theme=%s segments=%d has_audio=%s music=%s",
+        account_profile.account_id,
+        edit_plan.edit_style,
+        edit_plan.theme_id,
+        len(edit_plan.segments),
+        has_audio,
+        str(music_file) if music_file else "none",
+    )
 
     cmd = build_ffmpeg_command(
         source_path=source_path,

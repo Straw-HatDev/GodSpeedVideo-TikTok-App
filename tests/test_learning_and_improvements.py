@@ -499,6 +499,7 @@ class Level3VideoAndAgentImprovementsTests(unittest.IsolatedAsyncioTestCase):
             constraints=DifferentiationConstraints(),
             playbook_context="<LEARNED_ACCOUNT_MEMORY signals='2'>Prefer punchy hooks</LEARNED_ACCOUNT_MEMORY>",
             silence_ranges=[(1.2, 2.5), (9.0, 10.4)],
+            edit_style="standard",
         )
         self.assertIn("<DETECTED_SILENCES>", prompt)
         self.assertIn("1.20s-2.50s", prompt)

@@ -350,6 +350,117 @@ class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
+    async def test_direct_post_unaudited_privacy_fallback_and_401_refresh_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                video_file = Path(tmp) / "clip.mp4"
+                video_file.write_bytes(b"2" * 2048)
+
+                storage.save_oauth_token(
+                    OAuthTokenRecord(
+                        account_id="face_a",
+                        open_id="open_a",
+                        access_token="act_stale",
+                        refresh_token="rft_a",
+                        expires_at=(utc_now() + timedelta(hours=2)).isoformat(),
+                        refresh_expires_at=(utc_now() + timedelta(days=30)).isoformat(),
+                        scope="video.upload,video.publish",
+                    )
+                )
+
+                transport = RecordingTransport(
+                    [
+                        # 1. creator_info returns 401 access_token_invalid
+                        HttpResponse(
+                            status_code=401,
+                            body=json.dumps(
+                                {"error": {"code": "access_token_invalid", "message": "Invalid token"}}
+                            ).encode(),
+                        ),
+                        # 2. refresh_access_token succeeds
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "access_token": "act_fresh",
+                                    "refresh_token": "rft_fresh",
+                                    "expires_in": 7200,
+                                    "refresh_expires_in": 15552000,
+                                    "scope": "video.upload,video.publish",
+                                }
+                            ).encode(),
+                        ),
+                        # 3. creator_info retry succeeds with PUBLIC_TO_EVERYONE
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"privacy_level_options": ["PUBLIC_TO_EVERYONE", "SELF_ONLY"]},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        # 4. direct init rejected with unaudited_client_can_only_post_to_private_accounts
+                        HttpResponse(
+                            status_code=403,
+                            body=json.dumps(
+                                {
+                                    "error": {
+                                        "code": "unaudited_client_can_only_post_to_private_accounts",
+                                        "message": "Unaudited client can only post to private accounts",
+                                    }
+                                }
+                            ).encode(),
+                        ),
+                        # 5. direct init automatic retry with SELF_ONLY succeeds
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "publish_id": "v_pub_self~v2.456",
+                                        "upload_url": "https://open-upload.tiktokapis.com/direct/2",
+                                    },
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                        HttpResponse(status_code=201, body=b""),
+                        HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {"status": "PUBLISH_COMPLETE"},
+                                    "error": {"code": "ok", "message": ""},
+                                }
+                            ).encode(),
+                        ),
+                    ]
+                )
+                client = TikTokClient(
+                    client_key="ck",
+                    client_secret="cs",
+                    redirect_uri="https://example.com/cb",
+                    storage=storage,
+                    transport=transport,
+                    poll_interval_sec=0.01,
+                    oauth_scope="video.upload,video.publish",
+                )
+                pub_id = await client.upload_video_direct(
+                    "face_a",
+                    video_file,
+                    title="Auto fallback post",
+                    preferred_privacy="PUBLIC_TO_EVERYONE",
+                )
+                self.assertEqual(pub_id, "v_pub_self~v2.456")
+                self.assertEqual(client.last_direct_privacy_level, "SELF_ONLY")
+                self.assertEqual(storage.get_oauth_token("face_a").access_token, "act_fresh")
+                self.assertEqual(transport.calls[3]["json_body"]["post_info"]["privacy_level"], "PUBLIC_TO_EVERYONE")
+                self.assertEqual(transport.calls[4]["json_body"]["post_info"]["privacy_level"], "SELF_ONLY")
+            finally:
+                storage.close()
+
 
 if __name__ == "__main__":
     unittest.main()

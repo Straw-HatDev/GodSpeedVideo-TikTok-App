@@ -79,14 +79,16 @@ class TelegramWorkflowBot:
         app.add_handler(CommandHandler("brain", self._cmd_brain))
         app.add_handler(CommandHandler("perf", self._cmd_perf))
         app.add_handler(CommandHandler("music", self._cmd_music))
-        app.add_handler(CommandHandler("faceless", self._cmd_faceless))
         app.add_handler(CommandHandler("cancel", self._cmd_cancel))
         app.add_handler(
             MessageHandler(filters.VIDEO | filters.Document.VIDEO, self._handle_video_message)
         )
+        audio_doc_ext = filters.Document.FileExtension(
+            "mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"
+        )
         app.add_handler(
             MessageHandler(
-                filters.AUDIO | filters.VOICE | filters.Document.AUDIO,
+                filters.AUDIO | filters.VOICE | filters.Document.AUDIO | audio_doc_ext,
                 self._handle_audio_message,
             )
         )
@@ -150,15 +152,12 @@ class TelegramWorkflowBot:
         c_label = self._account_label("account_c")
         await update.effective_message.reply_text(
             "Send any video from your phone here to start!\n\n"
-            "You can route it to:\n"
-            f"• All 3 Accounts ({a_label}, {c_label} & {b_label} — all edited & staggered)\n"
-            f"• Both ({a_label} & {c_label} — unique themes, captions, hashtags & bottom subtitles)\n"
-            f"• {a_label} (themes, captions, hashtags & bottom subtitles)\n"
-            f"• {c_label} (themes, captions, hashtags & bottom subtitles)\n"
-            f"• {b_label} (unlimited creative director — full artistic control)\n\n"
-            f"Or use /faceless (or /faceless <topic>) to have {b_label} create a faceless "
-            "narrated clip from scratch with trending TikTok hooks, Gemini visuals & voiceover!\n\n"
-            "Commands: /accounts | /status | /brain | /perf | /music | /faceless | /cancel"
+            f"Accounts: {a_label}, {c_label}, and {b_label} (all unified).\n"
+            "For every clip, the AI automatically chooses the best visual theme per account, and you pick:\n"
+            "• Standard — cuts to talking/showing moments, adds bottom black-box subtitles with yellow spoken highlight, plus your music\n"
+            "• Edit — TikTok-style mixtape edit where video cuts match the audio beats\n\n"
+            "You can also send any MP3/M4A/WAV audio file anytime to save it to your music library.\n\n"
+            "Commands: /accounts | /status | /brain | /perf | /music | /cancel"
         )
 
     async def _cmd_accounts(self, update: Any, context: Any) -> None:
@@ -200,8 +199,10 @@ class TelegramWorkflowBot:
             return
         lines = ["Recent Video Jobs:\n"]
         for job in jobs:
+            err_note = f" — Error: {job.error_message[:120]}" if job.error_message else ""
             lines.append(
-                f"• [{job.status.value}] {self._account_label(job.account_id)} ({job.theme_id}) — {job.scheduled_at}"
+                f"• [{job.status.value}] {self._account_label(job.account_id)} "
+                f"[{job.edit_style} | {job.publish_target.value} | {job.theme_id}] — {job.scheduled_at}{err_note}"
             )
         await update.effective_message.reply_text("\n".join(lines))
 
@@ -231,20 +232,6 @@ class TelegramWorkflowBot:
         if not await self._guard(update):
             return
         await update.effective_message.reply_text(self.menu_engine.build_music_library_summary())
-
-    async def _cmd_faceless(self, update: Any, context: Any) -> None:
-        if not await self._guard(update):
-            return
-        args = getattr(context, "args", None) or []
-        topic = " ".join(args).strip() or None
-        _, response = self.menu_engine.start_faceless_session(
-            chat_id=update.effective_chat.id,
-            user_id=update.effective_user.id,
-            topic=topic,
-        )
-        await update.effective_message.reply_text(
-            response.text, reply_markup=_to_inline_markup(response)
-        )
 
     async def _handle_audio_message(self, update: Any, context: Any) -> None:
         if not await self._guard(update):
@@ -410,20 +397,17 @@ class TelegramWorkflowBot:
         if data.startswith("sched:") and not data.endswith(":custom"):
             parts = data.split(":")
             sess = self.storage.get_session(parts[1]) if len(parts) >= 2 else None
-            if sess is not None and sess.session_mode == "faceless":
+            if sess is not None and sess.edit_style == "edit":
                 await query.edit_message_text(
-                    "Quantum Carrot is writing a viral script, generating 9:16 visuals, "
-                    "recording Gemini voiceover, and rendering your faceless clip..."
+                    "AI agents are analyzing audio beats, picking themes, and rendering your TikTok mixtape edit..."
                 )
             else:
                 await query.edit_message_text(
-                    "AI agents are analyzing your video, selecting looks, and rendering edits..."
+                    "AI agents are cutting to talking/showing moments, adding spoken subtitles, mixing music, and rendering..."
                 )
-        elif data.startswith("setthm:"):
-            await query.edit_message_text("Re-rendering video with your selected theme...")
         elif data.startswith("setmus:") and not data.endswith(":upload") and not data.endswith(":back"):
             await query.edit_message_text(
-                "Re-rendering video with your selected music (vocal boost + noise reduction)..."
+                "Re-rendering video with your selected music..."
             )
 
         try:
@@ -442,7 +426,16 @@ class TelegramWorkflowBot:
                     datetime.fromisoformat(j.scheduled_at) <= now + timedelta(minutes=2)
                     for j in response.jobs
                 ):
-                    asyncio.create_task(self.scheduler.run_once())
+                    task = asyncio.create_task(self.scheduler.run_once())
+
+                    def _log_dispatch_done(t: asyncio.Task[Any]) -> None:
+                        if not t.cancelled() and t.exception() is not None:
+                            logger.error(
+                                "Immediate TikTok dispatch task failed",
+                                exc_info=t.exception(),
+                            )
+
+                    task.add_done_callback(_log_dispatch_done)
         except Exception as exc:
             logger.exception("Callback handling failed for %s", data)
             await context.bot.send_message(

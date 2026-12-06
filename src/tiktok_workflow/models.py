@@ -54,13 +54,18 @@ class PublishTarget(str, Enum):
     DIRECT = "direct"
 
 
+class EditStyle(str, Enum):
+    """Video editing mode chosen in the Telegram menu."""
+
+    STANDARD = "standard"
+    EDIT = "edit"
+
+
 class SessionStep(str, Enum):
     """Interactive Telegram bot menu steps."""
 
     SELECT_ACCOUNT = "select_account"
-    SELECT_THEME = "select_theme"
-    SELECT_FACELESS_STYLE = "select_faceless_style"
-    AWAITING_FACELESS_TOPIC = "awaiting_faceless_topic"
+    SELECT_EDIT_STYLE = "select_edit_style"
     SELECT_MUSIC = "select_music"
     AWAITING_MUSIC_UPLOAD = "awaiting_music_upload"
     SELECT_SCHEDULE = "select_schedule"
@@ -70,8 +75,6 @@ class SessionStep(str, Enum):
     AWAITING_CAPTION_EDIT = "awaiting_caption_edit"
     SELECT_RESCHEDULE_JOB = "select_reschedule_job"
     AWAITING_RESCHEDULE_TIME = "awaiting_reschedule_time"
-    SELECT_RETHEME_JOB = "select_retheme_job"
-    SELECT_NEW_THEME = "select_new_theme"
     AWAITING_JOB_MUSIC_UPLOAD = "awaiting_job_music_upload"
     AWAITING_FEEDBACK_NOTE = "awaiting_feedback_note"
     AWAITING_PERF_INPUT = "awaiting_perf_input"
@@ -98,7 +101,6 @@ class AccountProfile:
     framing_bias: str = "center_medium"
     keep_original_voice: bool = True
     creative_mode: bool = False
-    faceless_mode: bool = False
     ai_model: str | None = None
 
     @classmethod
@@ -108,7 +110,7 @@ class AccountProfile:
             account_id=str(data["account_id"]),
             display_name=str(data["display_name"]),
             short_label=str(data.get("short_label", data["display_name"])),
-            content_type=str(data.get("content_type", "face_talking")),
+            content_type=str(data.get("content_type", "creator_clip")),
             text_mode=TextMode(data["text_mode"]),
             persona=str(data["persona"]),
             tone=str(data["tone"]),
@@ -121,7 +123,6 @@ class AccountProfile:
             framing_bias=str(data.get("framing_bias", "center_medium")),
             keep_original_voice=bool(data.get("keep_original_voice", True)),
             creative_mode=bool(data.get("creative_mode", False)),
-            faceless_mode=bool(data.get("faceless_mode", False)),
             ai_model=str(raw_model).strip() if raw_model else None,
         )
 
@@ -215,6 +216,7 @@ class EditPlan:
     edit_notes: str = ""
     recommended_post_time: str | None = None
     music_path: str | None = None
+    edit_style: str = "standard"
 
     def full_caption(self) -> str:
         tags = " ".join(self.hashtags).strip()
@@ -234,6 +236,7 @@ class EditPlan:
             "edit_notes": self.edit_notes,
             "recommended_post_time": self.recommended_post_time,
             "music_path": self.music_path,
+            "edit_style": self.edit_style,
         }
 
     @classmethod
@@ -249,6 +252,7 @@ class EditPlan:
             edit_notes=str(data.get("edit_notes", "")),
             recommended_post_time=data.get("recommended_post_time"),
             music_path=data.get("music_path"),
+            edit_style=str(data.get("edit_style") or "standard"),
         )
 
 
@@ -288,6 +292,7 @@ class VideoJob:
     retry_count: int = 0
     music_path: str | None = None
     publish_target: PublishTarget = PublishTarget.DRAFT
+    edit_style: str = "standard"
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -308,6 +313,7 @@ class TelegramSession:
     source_video_path: str
     video_duration_sec: float = 30.0
     target_selection: str = ""
+    edit_style: str = "standard"
     selected_theme_override: str | None = None
     selected_music_path: str | None = None
     scheduled_at_iso: str | None = None
@@ -315,9 +321,6 @@ class TelegramSession:
     state: SessionStep = SessionStep.SELECT_ACCOUNT
     active_job_ids: list[str] = field(default_factory=list)
     editing_job_id: str | None = None
-    session_mode: str = "video_edit"
-    faceless_topic: str | None = None
-    faceless_hook_style: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 

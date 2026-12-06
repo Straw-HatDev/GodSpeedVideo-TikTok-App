@@ -5,7 +5,7 @@
       "account_id": "face_a",
       "display_name": "SimulaCode",
       "short_label": "SimulaCode",
-      "content_type": "face_talking",
+      "content_type": "creator_clip",
       "text_mode": "subtitles_only",
       "creative_mode": false,
       "persona": "Direct, authentic, story-driven conversationalist sharing relatable takeaways and behind-the-scenes thoughts.",
@@ -27,7 +27,8 @@
         "#authenticity"
       ],
       "forbidden_hashtags_from": [
-        "account_c"
+        "account_c",
+        "face_b"
       ],
       "preferred_post_hours": [
         11,
@@ -41,23 +42,15 @@
       "account_id": "face_b",
       "display_name": "Quantum Carrot",
       "short_label": "Quantum Carrot",
-      "content_type": "creative_unrestricted",
-      "text_mode": "overlays_and_subtitles",
-      "creative_mode": true,
-      "faceless_mode": true,
-      "ai_model": "gemini-3.5-flash",
-      "persona": "Unrestricted, visionary TikTok creative director with total artistic freedom to transform raw footage into scroll-stopping, high-retention edits using cold-open hooks, rhythm cuts, speed ramps, visual effects, pattern interrupts, kinetic titles, and unforgettable storytelling.",
-      "tone": "wildly creative, bold, unpredictable, cinematic, high-retention, scroll-stopping",
+      "content_type": "creator_clip",
+      "text_mode": "subtitles_only",
+      "creative_mode": false,
+      "persona": "Bold, high-energy TikTok creator and visual storyteller crafting punchy hooks, sharp rhythm cuts, and scroll-stopping edits.",
+      "tone": "bold, cinematic, punchy, high-retention, scroll-stopping",
       "visual_theme_pool": [
         "bold_pop",
         "neon_highlight",
-        "editorial_frame",
-        "warm_cinematic",
-        "crisp_studio",
-        "clean_minimal",
-        "cool_editorial",
-        "moody_contrast",
-        "bright_daylight"
+        "editorial_frame"
       ],
       "default_theme_id": "bold_pop",
       "hashtag_pool": [
@@ -70,20 +63,23 @@
         "#storytelling",
         "#tiktok"
       ],
-      "forbidden_hashtags_from": [],
+      "forbidden_hashtags_from": [
+        "face_a",
+        "account_c"
+      ],
       "preferred_post_hours": [
         13,
         19
       ],
-      "cutting_style": "unrestricted_creative",
-      "framing_bias": "dynamic_creative",
+      "cutting_style": "dynamic_punch",
+      "framing_bias": "dynamic_medium",
       "keep_original_voice": true
     },
     "account_c": {
       "account_id": "account_c",
       "display_name": "StrawHat-dev",
       "short_label": "StrawHat-dev",
-      "content_type": "face_talking",
+      "content_type": "creator_clip",
       "text_mode": "subtitles_only",
       "creative_mode": false,
       "persona": "Fast-paced, contrarian, tactical commentator delivering sharp lessons, coding insights, and bold hot takes.",
@@ -105,7 +101,8 @@
         "#focus"
       ],
       "forbidden_hashtags_from": [
-        "face_a"
+        "face_a",
+        "face_b"
       ],
       "preferred_post_hours": [
         15,

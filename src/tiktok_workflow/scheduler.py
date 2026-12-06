@@ -14,7 +14,7 @@ from tiktok_workflow.config import AccountsConfig
 from tiktok_workflow.models import AccountProfile, JobStatus, PublishTarget, VideoJob, utc_now
 from tiktok_workflow.music import format_track_label
 from tiktok_workflow.storage import WorkflowStorage
-from tiktok_workflow.tiktok_client import TikTokClient
+from tiktok_workflow.tiktok_client import TikTokAuthError, TikTokClient
 
 if TYPE_CHECKING:
     from tiktok_workflow.learning import LearningEngine
@@ -24,9 +24,18 @@ logger = logging.getLogger(__name__)
 NotifyCallback = Callable[[int, str], Awaitable[None]]
 
 
-def format_inbox_ready_notification(job: VideoJob, account: AccountProfile) -> str:
+def format_inbox_ready_notification(
+    job: VideoJob,
+    account: AccountProfile,
+    *,
+    note: str = "",
+) -> str:
     """Format an HTML Telegram notification with a 1-tap copyable caption/hashtag block."""
     safe_account = html.escape(account.display_name, quote=False)
+    safe_style = html.escape(
+        "Edit (Mixtape Beat-Sync)" if job.edit_style == "edit" else "Standard",
+        quote=False,
+    )
     safe_theme = html.escape(job.theme_id, quote=False)
     safe_publish_id = html.escape(job.publish_id or "pending", quote=False)
     safe_copy = html.escape(job.full_caption(), quote=False)
@@ -37,23 +46,34 @@ def format_inbox_ready_notification(job: VideoJob, account: AccountProfile) -> s
     else:
         music_line = ""
         sound_step = "2. Pick your trending sound manually\n"
+    note_block = f"\n<i>{html.escape(note, quote=False)}</i>\n" if note else ""
     return (
         f"<b>Draft Ready in TikTok Inbox!</b>\n\n"
         f"<b>Account:</b> {safe_account}\n"
+        f"<b>Style:</b> <code>{safe_style}</code>\n"
         f"<b>Theme:</b> <code>{safe_theme}</code>\n"
         f"{music_line}"
-        f"<b>Publish ID:</b> <code>{safe_publish_id}</code>\n\n"
+        f"<b>Publish ID:</b> <code>{safe_publish_id}</code>{note_block}\n\n"
         f"<b>Next in TikTok app:</b>\n"
-        f"1. Open your TikTok Inbox notification for this draft\n"
+        f"1. Open TikTok -&gt; Inbox -&gt; System Notifications -&gt; tap the draft notification from your app\n"
         f"{sound_step}"
         f"3. Tap to copy and paste this caption + hashtags:\n\n"
         f"<pre><code>{safe_copy}</code></pre>"
     )
 
 
-def format_direct_published_notification(job: VideoJob, account: AccountProfile) -> str:
+def format_direct_published_notification(
+    job: VideoJob,
+    account: AccountProfile,
+    *,
+    privacy_note: str = "",
+) -> str:
     """Format an HTML Telegram confirmation when a video is published directly to a TikTok account."""
     safe_account = html.escape(account.display_name, quote=False)
+    safe_style = html.escape(
+        "Edit (Mixtape Beat-Sync)" if job.edit_style == "edit" else "Standard",
+        quote=False,
+    )
     safe_theme = html.escape(job.theme_id, quote=False)
     safe_publish_id = html.escape(job.publish_id or "pending", quote=False)
     safe_copy = html.escape(job.full_caption(), quote=False)
@@ -62,27 +82,41 @@ def format_direct_published_notification(job: VideoJob, account: AccountProfile)
         if job.music_path
         else ""
     )
+    priv_block = f"\n<i>{html.escape(privacy_note, quote=False)}</i>\n" if privacy_note else ""
     return (
         f"<b>Posted Directly to TikTok!</b>\n\n"
         f"<b>Account:</b> {safe_account}\n"
+        f"<b>Style:</b> <code>{safe_style}</code>\n"
         f"<b>Theme:</b> <code>{safe_theme}</code>\n"
         f"{music_line}"
-        f"<b>Publish ID:</b> <code>{safe_publish_id}</code>\n\n"
+        f"<b>Publish ID:</b> <code>{safe_publish_id}</code>{priv_block}\n\n"
         f"<b>Caption Posted:</b>\n"
         f"<pre><code>{safe_copy}</code></pre>"
     )
 
 
-def format_job_failure_notification(job: VideoJob, account: AccountProfile, error: str) -> str:
+def format_job_failure_notification(
+    job: VideoJob,
+    account: AccountProfile,
+    error: str,
+    *,
+    auth_url: str = "",
+) -> str:
     """Format an HTML Telegram error alert when a job fails permanently."""
     safe_account = html.escape(account.display_name, quote=False)
     safe_job_id = html.escape(job.job_id, quote=False)
     safe_error = html.escape(error, quote=False)
+    auth_line = (
+        f"\n<b>Reconnect TikTok OAuth:</b> {html.escape(auth_url, quote=False)}"
+        if auth_url
+        else ""
+    )
     return (
         f"<b>TikTok Draft Upload Failed</b>\n\n"
         f"<b>Account:</b> {safe_account}\n"
         f"<b>Job ID:</b> <code>{safe_job_id}</code>\n"
         f"<b>Error:</b> {safe_error}"
+        f"{auth_line}"
     )
 
 
@@ -101,6 +135,7 @@ class DraftScheduler:
         learning_engine: LearningEngine | None = None,
         metrics_sync_interval_seconds: int = 21600,
         preferred_privacy: str = "PUBLIC_TO_EVERYONE",
+        public_base_url: str = "",
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
@@ -111,53 +146,119 @@ class DraftScheduler:
         self.learning_engine = learning_engine
         self.metrics_sync_interval_seconds = max(60, int(metrics_sync_interval_seconds))
         self.preferred_privacy = preferred_privacy
+        self.public_base_url = public_base_url.rstrip("/")
         self._last_metrics_sync: datetime | None = None
+        self._run_lock = asyncio.Lock()
+
+    def _auth_start_url(self, account_id: str) -> str:
+        if self.public_base_url:
+            return f"{self.public_base_url}/auth/tiktok/start/{account_id}"
+        return f"/auth/tiktok/start/{account_id}"
 
     async def run_once(self, now: datetime | None = None) -> list[VideoJob]:
         """Process all currently due approved jobs once and return updated job objects."""
-        current = (now or utc_now()).astimezone(timezone.utc)
-        due_jobs = self.storage.get_due_jobs(now_iso=current.isoformat())
-        processed: list[VideoJob] = []
+        async with self._run_lock:
+            current = (now or utc_now()).astimezone(timezone.utc)
+            due_jobs = self.storage.get_due_jobs(now_iso=current.isoformat())
+            processed: list[VideoJob] = []
 
-        for job in due_jobs:
-            account = self.accounts_config.get(job.account_id)
-            self.storage.update_job_status(job.job_id, JobStatus.UPLOADING, error_message=None)
-
-            try:
-                if job.publish_target == PublishTarget.DIRECT:
-                    publish_id = await self.tiktok_client.upload_video_direct(
-                        job.account_id,
-                        Path(job.rendered_video_path),
-                        title=job.full_caption(),
-                        preferred_privacy=self.preferred_privacy,
-                    )
-                    target_status = JobStatus.PUBLISHED
-                else:
-                    publish_id = await self.tiktok_client.upload_video_to_inbox(
-                        job.account_id,
-                        Path(job.rendered_video_path),
-                    )
-                    target_status = JobStatus.SENT_TO_INBOX
-
-                updated = self.storage.update_job_status(
+            for job in due_jobs:
+                account = self.accounts_config.get(job.account_id)
+                self.storage.update_job_status(job.job_id, JobStatus.UPLOADING, error_message=None)
+                logger.info(
+                    "Dispatching TikTok job %s (account=%s target=%s style=%s)",
                     job.job_id,
-                    target_status,
-                    publish_id=publish_id,
-                    error_message=None,
+                    job.account_id,
+                    job.publish_target.value,
+                    job.edit_style,
                 )
-                if updated is not None:
-                    self._cleanup_job_files(updated)
-                    processed.append(updated)
-                    msg = (
-                        format_direct_published_notification(updated, account)
-                        if target_status == JobStatus.PUBLISHED
-                        else format_inbox_ready_notification(updated, account)
+
+                try:
+                    fallback_note = ""
+                    privacy_note = ""
+                    if job.publish_target == PublishTarget.DIRECT:
+                        tok = self.storage.get_oauth_token(job.account_id)
+                        if (
+                            tok is not None
+                            and "video.publish" not in tok.scope
+                            and "video.upload" in tok.scope
+                        ):
+                            logger.warning(
+                                "Account %s lacks video.publish scope; falling back to TikTok Inbox Drafts for job %s",
+                                job.account_id,
+                                job.job_id,
+                            )
+                            publish_id = await self.tiktok_client.upload_video_to_inbox(
+                                job.account_id,
+                                Path(job.rendered_video_path),
+                            )
+                            target_status = JobStatus.SENT_TO_INBOX
+                            fallback_note = (
+                                "Delivered to TikTok Drafts because this account lacks 'video.publish' "
+                                f"(Direct Post) permission. Reconnect: {self._auth_start_url(job.account_id)}"
+                            )
+                        else:
+                            publish_id = await self.tiktok_client.upload_video_direct(
+                                job.account_id,
+                                Path(job.rendered_video_path),
+                                title=job.full_caption(),
+                                preferred_privacy=self.preferred_privacy,
+                            )
+                            target_status = JobStatus.PUBLISHED
+                            actual_priv = getattr(
+                                self.tiktok_client,
+                                "last_direct_privacy_level",
+                                self.preferred_privacy,
+                            )
+                            if actual_priv == "SELF_ONLY" and self.preferred_privacy != "SELF_ONLY":
+                                privacy_note = (
+                                    "Note: TikTok posted this as Private (SELF_ONLY) because the app is "
+                                    "unaudited for public Direct Post — you can change visibility in TikTok."
+                                )
+                    else:
+                        publish_id = await self.tiktok_client.upload_video_to_inbox(
+                            job.account_id,
+                            Path(job.rendered_video_path),
+                        )
+                        target_status = JobStatus.SENT_TO_INBOX
+
+                    updated = self.storage.update_job_status(
+                        job.job_id,
+                        target_status,
+                        publish_id=publish_id,
+                        error_message=None,
                     )
-                    await self._safe_notify(updated.chat_id, msg)
-            except Exception as exc:
-                err_text = str(exc)
-                next_retry = job.retry_count + 1
-                if next_retry >= self.max_retries:
+                    if updated is not None:
+                        self._cleanup_job_files(updated)
+                        processed.append(updated)
+                        msg = (
+                            format_direct_published_notification(
+                                updated,
+                                account,
+                                privacy_note=privacy_note,
+                            )
+                            if target_status == JobStatus.PUBLISHED
+                            else format_inbox_ready_notification(
+                                updated,
+                                account,
+                                note=fallback_note,
+                            )
+                        )
+                        await self._safe_notify(updated.chat_id, msg)
+                        logger.info(
+                            "Delivered job %s to TikTok (%s, publish_id=%s)",
+                            updated.job_id,
+                            target_status.value,
+                            publish_id,
+                        )
+                except (TikTokAuthError, FileNotFoundError) as exc:
+                    err_text = str(exc)
+                    logger.error(
+                        "TikTok delivery failed immediately for job %s (%s): %s",
+                        job.job_id,
+                        job.account_id,
+                        err_text,
+                    )
                     updated = self.storage.update_job_status(
                         job.job_id,
                         JobStatus.FAILED,
@@ -166,26 +267,54 @@ class DraftScheduler:
                     )
                     if updated is not None:
                         processed.append(updated)
+                        auth_link = self._auth_start_url(job.account_id) if isinstance(exc, TikTokAuthError) else ""
                         await self._safe_notify(
                             updated.chat_id,
-                            format_job_failure_notification(updated, account, err_text),
+                            format_job_failure_notification(
+                                updated,
+                                account,
+                                err_text,
+                                auth_url=auth_link,
+                            ),
                         )
-                else:
-                    # Re-queue with linear backoff so transient network/token errors retry cleanly.
-                    updated = self.storage.update_job_status(
+                except Exception as exc:
+                    err_text = str(exc)
+                    next_retry = job.retry_count + 1
+                    logger.exception(
+                        "TikTok upload failed for job %s (attempt %d/%d)",
                         job.job_id,
-                        JobStatus.APPROVED,
-                        error_message=err_text,
-                        increment_retry=True,
+                        next_retry,
+                        self.max_retries,
                     )
-                    if updated is not None:
-                        updated.scheduled_at = (
-                            current + timedelta(minutes=2 * next_retry)
-                        ).isoformat()
-                        self.storage.save_job(updated)
-                        processed.append(updated)
+                    if next_retry >= self.max_retries:
+                        updated = self.storage.update_job_status(
+                            job.job_id,
+                            JobStatus.FAILED,
+                            error_message=err_text,
+                            increment_retry=True,
+                        )
+                        if updated is not None:
+                            processed.append(updated)
+                            await self._safe_notify(
+                                updated.chat_id,
+                                format_job_failure_notification(updated, account, err_text),
+                            )
+                    else:
+                        # Re-queue with linear backoff so transient network errors retry cleanly.
+                        updated = self.storage.update_job_status(
+                            job.job_id,
+                            JobStatus.APPROVED,
+                            error_message=err_text,
+                            increment_retry=True,
+                        )
+                        if updated is not None:
+                            updated.scheduled_at = (
+                                current + timedelta(minutes=2 * next_retry)
+                            ).isoformat()
+                            self.storage.save_job(updated)
+                            processed.append(updated)
 
-        return processed
+            return processed
 
     def _cleanup_job_files(self, job: VideoJob) -> None:
         """Delete rendered artifacts and unreferenced raw source videos after upload."""

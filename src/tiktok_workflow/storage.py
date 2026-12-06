@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tiktok_workflow.models import (
@@ -75,6 +76,7 @@ class WorkflowStorage:
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     music_path TEXT,
                     publish_target TEXT NOT NULL DEFAULT 'draft',
+                    edit_style TEXT NOT NULL DEFAULT 'standard',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -92,6 +94,7 @@ class WorkflowStorage:
                     source_video_path TEXT NOT NULL,
                     video_duration_sec REAL NOT NULL,
                     target_selection TEXT NOT NULL,
+                    edit_style TEXT NOT NULL DEFAULT 'standard',
                     selected_theme_override TEXT,
                     selected_music_path TEXT,
                     scheduled_at_iso TEXT,
@@ -99,9 +102,6 @@ class WorkflowStorage:
                     state TEXT NOT NULL,
                     active_job_ids_json TEXT NOT NULL,
                     editing_job_id TEXT,
-                    session_mode TEXT NOT NULL DEFAULT 'video_edit',
-                    faceless_topic TEXT,
-                    faceless_hook_style TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -169,6 +169,10 @@ class WorkflowStorage:
             self._conn.execute(
                 "ALTER TABLE video_jobs ADD COLUMN publish_target TEXT NOT NULL DEFAULT 'draft'"
             )
+        if "edit_style" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE video_jobs ADD COLUMN edit_style TEXT NOT NULL DEFAULT 'standard'"
+            )
 
         session_cols = {
             str(r["name"])
@@ -182,17 +186,9 @@ class WorkflowStorage:
             self._conn.execute(
                 "ALTER TABLE telegram_sessions ADD COLUMN publish_target TEXT NOT NULL DEFAULT 'draft'"
             )
-        if "session_mode" not in session_cols:
+        if "edit_style" not in session_cols:
             self._conn.execute(
-                "ALTER TABLE telegram_sessions ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'video_edit'"
-            )
-        if "faceless_topic" not in session_cols:
-            self._conn.execute(
-                "ALTER TABLE telegram_sessions ADD COLUMN faceless_topic TEXT"
-            )
-        if "faceless_hook_style" not in session_cols:
-            self._conn.execute(
-                "ALTER TABLE telegram_sessions ADD COLUMN faceless_hook_style TEXT"
+                "ALTER TABLE telegram_sessions ADD COLUMN edit_style TEXT NOT NULL DEFAULT 'standard'"
             )
 
     def close(self) -> None:
@@ -292,7 +288,15 @@ class WorkflowStorage:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _normalize_utc_iso(ts: str) -> str:
+        parsed = datetime.fromisoformat(ts)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+
+    @staticmethod
     def _row_to_job(row: sqlite3.Row) -> VideoJob:
+        keys = set(row.keys())
         return VideoJob(
             job_id=str(row["job_id"]),
             batch_id=str(row["batch_id"]),
@@ -312,11 +316,13 @@ class WorkflowStorage:
             retry_count=int(row["retry_count"]),
             music_path=row["music_path"],
             publish_target=PublishTarget(str(row["publish_target"] or "draft")),
+            edit_style=str(row["edit_style"] or "standard") if "edit_style" in keys else "standard",
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
 
     def save_job(self, job: VideoJob) -> VideoJob:
+        job.scheduled_at = self._normalize_utc_iso(job.scheduled_at)
         job.updated_at = utc_now_iso()
         with self._lock, self._conn:
             self._conn.execute(
@@ -326,9 +332,9 @@ class WorkflowStorage:
                     source_video_path, rendered_video_path, theme_id,
                     edit_plan_json, caption, hashtags_json, status,
                     scheduled_at, publish_id, error_message, retry_count,
-                    music_path, publish_target, created_at, updated_at
+                    music_path, publish_target, edit_style, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     rendered_video_path=excluded.rendered_video_path,
                     theme_id=excluded.theme_id,
@@ -342,6 +348,7 @@ class WorkflowStorage:
                     retry_count=excluded.retry_count,
                     music_path=excluded.music_path,
                     publish_target=excluded.publish_target,
+                    edit_style=excluded.edit_style,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -363,6 +370,7 @@ class WorkflowStorage:
                     job.retry_count,
                     job.music_path,
                     job.publish_target.value,
+                    job.edit_style,
                     job.created_at,
                     job.updated_at,
                 ),
@@ -409,17 +417,32 @@ class WorkflowStorage:
 
     def get_due_jobs(self, now_iso: str | None = None) -> list[VideoJob]:
         """Return approved jobs whose scheduled_at <= now_iso (ISO-8601 UTC)."""
-        cutoff = now_iso or utc_now_iso()
+        cutoff_str = now_iso or utc_now_iso()
+        cutoff_dt = datetime.fromisoformat(cutoff_str)
+        if cutoff_dt.tzinfo is None:
+            cutoff_dt = cutoff_dt.replace(tzinfo=timezone.utc)
+        cutoff_dt = cutoff_dt.astimezone(timezone.utc)
+
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM video_jobs
-                WHERE status = ? AND scheduled_at <= ?
+                WHERE status = ?
                 ORDER BY scheduled_at ASC
                 """,
-                (JobStatus.APPROVED.value, cutoff),
+                (JobStatus.APPROVED.value,),
             ).fetchall()
-        return [self._row_to_job(r) for r in rows]
+
+        due: list[VideoJob] = []
+        for row in rows:
+            job = self._row_to_job(row)
+            sched_dt = datetime.fromisoformat(job.scheduled_at)
+            if sched_dt.tzinfo is None:
+                sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+            if sched_dt.astimezone(timezone.utc) <= cutoff_dt:
+                due.append(job)
+        due.sort(key=lambda j: datetime.fromisoformat(j.scheduled_at).astimezone(timezone.utc))
+        return due
 
     def update_job_status(
         self,
@@ -498,6 +521,12 @@ class WorkflowStorage:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> TelegramSession:
+        keys = set(row.keys())
+        raw_state = str(row["state"])
+        try:
+            state = SessionStep(raw_state)
+        except ValueError:
+            state = SessionStep.COMPLETED
         return TelegramSession(
             session_id=str(row["session_id"]),
             chat_id=int(row["chat_id"]),
@@ -505,16 +534,14 @@ class WorkflowStorage:
             source_video_path=str(row["source_video_path"]),
             video_duration_sec=float(row["video_duration_sec"]),
             target_selection=str(row["target_selection"]),
+            edit_style=str(row["edit_style"] or "standard") if "edit_style" in keys else "standard",
             selected_theme_override=row["selected_theme_override"],
             selected_music_path=row["selected_music_path"],
             scheduled_at_iso=row["scheduled_at_iso"],
             publish_target=PublishTarget(str(row["publish_target"] or "draft")),
-            state=SessionStep(str(row["state"])),
+            state=state,
             active_job_ids=[str(j) for j in json.loads(row["active_job_ids_json"])],
             editing_job_id=row["editing_job_id"],
-            session_mode=str(row["session_mode"] or "video_edit"),
-            faceless_topic=row["faceless_topic"],
-            faceless_hook_style=row["faceless_hook_style"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
@@ -526,15 +553,16 @@ class WorkflowStorage:
                 """
                 INSERT INTO telegram_sessions (
                     session_id, chat_id, user_id, source_video_path,
-                    video_duration_sec, target_selection, selected_theme_override,
-                    selected_music_path, scheduled_at_iso, publish_target, state,
+                    video_duration_sec, target_selection, edit_style,
+                    selected_theme_override, selected_music_path,
+                    scheduled_at_iso, publish_target, state,
                     active_job_ids_json, editing_job_id,
-                    session_mode, faceless_topic, faceless_hook_style,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     target_selection=excluded.target_selection,
+                    edit_style=excluded.edit_style,
                     selected_theme_override=excluded.selected_theme_override,
                     selected_music_path=excluded.selected_music_path,
                     scheduled_at_iso=excluded.scheduled_at_iso,
@@ -542,9 +570,6 @@ class WorkflowStorage:
                     state=excluded.state,
                     active_job_ids_json=excluded.active_job_ids_json,
                     editing_job_id=excluded.editing_job_id,
-                    session_mode=excluded.session_mode,
-                    faceless_topic=excluded.faceless_topic,
-                    faceless_hook_style=excluded.faceless_hook_style,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -554,6 +579,7 @@ class WorkflowStorage:
                     session.source_video_path,
                     session.video_duration_sec,
                     session.target_selection,
+                    session.edit_style,
                     session.selected_theme_override,
                     session.selected_music_path,
                     session.scheduled_at_iso,
@@ -561,9 +587,6 @@ class WorkflowStorage:
                     session.state.value,
                     json.dumps(session.active_job_ids),
                     session.editing_job_id,
-                    session.session_mode,
-                    session.faceless_topic,
-                    session.faceless_hook_style,
                     session.created_at,
                     session.updated_at,
                 ),

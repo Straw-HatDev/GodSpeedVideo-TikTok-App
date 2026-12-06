@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -12,6 +13,8 @@ from urllib.parse import urlencode
 
 from tiktok_workflow.models import OAuthTokenRecord, utc_now
 from tiktok_workflow.storage import WorkflowStorage
+
+logger = logging.getLogger(__name__)
 
 TIKTOK_AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
@@ -139,6 +142,32 @@ def _select_privacy_level(options: list[str], preferred: str) -> str:
     return clean[0]
 
 
+def _is_token_invalid(status_code: int, err: dict[str, Any]) -> bool:
+    code = str(err.get("code") or "").strip().lower()
+    msg = str(err.get("message") or "").strip().lower()
+    return (
+        status_code == 401
+        or code == "access_token_invalid"
+        or "access_token_invalid" in msg
+        or "invalid access token" in msg
+    )
+
+
+def _is_scope_error(err: dict[str, Any]) -> bool:
+    code = str(err.get("code") or "").strip().lower()
+    return code in ("scope_not_authorized", "insufficient_permissions")
+
+
+def _is_unaudited_privacy_error(err: dict[str, Any]) -> bool:
+    code = str(err.get("code") or "").strip().lower()
+    msg = str(err.get("message") or "").strip().lower()
+    return (
+        "unaudited_client" in code
+        or "unaudited" in msg
+        or ("private" in msg and "privacy" in msg)
+    )
+
+
 class TikTokClient:
     """Handles TikTok OAuth v2 token lifecycle and Drafts/Inbox video uploads."""
 
@@ -162,6 +191,7 @@ class TikTokClient:
         self.poll_interval_sec = poll_interval_sec
         self.poll_timeout_sec = poll_timeout_sec
         self.oauth_scope = oauth_scope
+        self.last_direct_privacy_level: str = "PUBLIC_TO_EVERYONE"
 
     def build_authorize_url(self, state: str, scope: str | None = None) -> str:
         """Build the TikTok OAuth v2 authorization URL for a creator account."""
@@ -280,24 +310,41 @@ class TikTokClient:
                         f"TikTok chunk PUT failed ({put_resp.status_code}): {put_resp.text}"
                     )
 
-    async def query_creator_info(self, access_token: str) -> dict[str, Any]:
+    async def query_creator_info(
+        self,
+        access_token: str,
+        *,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
         """Query the TikTok creator's Direct Post privacy options and interaction settings."""
-        resp = await self.transport.request(
-            "POST",
-            TIKTOK_CREATOR_INFO_URL,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json; charset=UTF-8",
-            },
-            json_body={},
-        )
-        payload = resp.json()
-        err = payload.get("error", {})
-        if resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+        token = access_token
+        for attempt in range(2):
+            resp = await self.transport.request(
+                "POST",
+                TIKTOK_CREATOR_INFO_URL,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                json_body={},
+            )
+            payload = resp.json()
+            err = payload.get("error", {})
+            if resp.status_code < 400 and (not err or err.get("code") in (None, "", "ok")):
+                return dict(payload.get("data", {}))
+            if attempt == 0 and account_id and _is_token_invalid(resp.status_code, err):
+                logger.warning("TikTok access token invalid during creator_info for %s; refreshing", account_id)
+                refreshed = await self.refresh_access_token(account_id)
+                token = refreshed.access_token
+                continue
+            if _is_token_invalid(resp.status_code, err) or _is_scope_error(err):
+                raise TikTokAuthError(
+                    f"TikTok authorization failed during creator_info ({resp.status_code}): {err or resp.text}"
+                )
             raise TikTokAPIError(
                 f"TikTok creator_info query failed ({resp.status_code}): {err or resp.text}"
             )
-        return dict(payload.get("data", {}))
+        return {}
 
     async def upload_video_to_inbox(self, account_id: str, video_path: Path) -> str:
         """Upload a rendered MP4 to the account's TikTok Inbox drafts and return publish_id."""
@@ -317,18 +364,30 @@ class TikTokClient:
                 "total_chunk_count": total_chunk_count,
             }
         }
-        init_resp = await self.transport.request(
-            "POST",
-            TIKTOK_INBOX_INIT_URL,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json; charset=UTF-8",
-            },
-            json_body=init_payload,
-        )
-        init_data = init_resp.json()
-        err = init_data.get("error", {})
-        if init_resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+        init_data: dict[str, Any] = {}
+        for attempt in range(2):
+            init_resp = await self.transport.request(
+                "POST",
+                TIKTOK_INBOX_INIT_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                json_body=init_payload,
+            )
+            init_data = init_resp.json()
+            err = init_data.get("error", {})
+            if init_resp.status_code < 400 and (not err or err.get("code") in (None, "", "ok")):
+                break
+            if attempt == 0 and _is_token_invalid(init_resp.status_code, err):
+                logger.warning("TikTok token invalid during inbox init for %s; refreshing", account_id)
+                refreshed = await self.refresh_access_token(account_id)
+                access_token = refreshed.access_token
+                continue
+            if _is_token_invalid(init_resp.status_code, err) or _is_scope_error(err):
+                raise TikTokAuthError(
+                    f"TikTok authorization failed for Inbox upload ({init_resp.status_code}): {err or init_resp.text}"
+                )
             raise TikTokAPIError(
                 f"TikTok Inbox init failed ({init_resp.status_code}): {err or init_resp.text}"
             )
@@ -336,6 +395,14 @@ class TikTokClient:
         data_block = init_data.get("data", {})
         publish_id = str(data_block["publish_id"])
         upload_url = str(data_block["upload_url"])
+        logger.info(
+            "Uploading %s (%d bytes, %d chunk(s)) to TikTok Inbox for %s (publish_id=%s)",
+            video_path.name,
+            video_size,
+            total_chunk_count,
+            account_id,
+            publish_id,
+        )
 
         await self._upload_chunks_to_url(upload_url, video_path, video_size, ranges)
         await self.wait_until_inbox_ready(access_token, publish_id)
@@ -361,7 +428,9 @@ class TikTokClient:
                 f"Re-authorize via /auth/tiktok/start/{account_id}."
             )
 
-        creator_info = await self.query_creator_info(access_token)
+        creator_info = await self.query_creator_info(access_token, account_id=account_id)
+        # Re-read token in case query_creator_info refreshed it
+        access_token = await self.ensure_valid_access_token(account_id)
         privacy_level = _select_privacy_level(
             list(creator_info.get("privacy_level_options", [])),
             preferred_privacy,
@@ -370,41 +439,74 @@ class TikTokClient:
         video_size = video_path.stat().st_size
         chunk_size, total_chunk_count, ranges = compute_upload_chunks(video_size)
 
-        init_payload = {
-            "post_info": {
-                "title": title.strip()[:2200],
-                "privacy_level": privacy_level,
-                "disable_comment": bool(creator_info.get("comment_disabled", False)),
-                "disable_duet": bool(creator_info.get("duet_disabled", False)),
-                "disable_stitch": bool(creator_info.get("stitch_disabled", False)),
-                "video_cover_timestamp_ms": 1000,
-            },
-            "source_info": {
-                "source": "FILE_UPLOAD",
-                "video_size": video_size,
-                "chunk_size": chunk_size,
-                "total_chunk_count": total_chunk_count,
-            },
-        }
-        init_resp = await self.transport.request(
-            "POST",
-            TIKTOK_DIRECT_INIT_URL,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json; charset=UTF-8",
-            },
-            json_body=init_payload,
-        )
-        init_data = init_resp.json()
-        err = init_data.get("error", {})
-        if init_resp.status_code >= 400 or (err and err.get("code") not in (None, "", "ok")):
+        def _build_direct_payload(priv: str) -> dict[str, Any]:
+            return {
+                "post_info": {
+                    "title": title.strip()[:2200],
+                    "privacy_level": priv,
+                    "disable_comment": bool(creator_info.get("comment_disabled", False)),
+                    "disable_duet": bool(creator_info.get("duet_disabled", False)),
+                    "disable_stitch": bool(creator_info.get("stitch_disabled", False)),
+                    "video_cover_timestamp_ms": 1000,
+                },
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": video_size,
+                    "chunk_size": chunk_size,
+                    "total_chunk_count": total_chunk_count,
+                },
+            }
+
+        init_data: dict[str, Any] = {}
+        refreshed_once = False
+        while True:
+            init_resp = await self.transport.request(
+                "POST",
+                TIKTOK_DIRECT_INIT_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                json_body=_build_direct_payload(privacy_level),
+            )
+            init_data = init_resp.json()
+            err = init_data.get("error", {})
+            if init_resp.status_code < 400 and (not err or err.get("code") in (None, "", "ok")):
+                break
+            if not refreshed_once and _is_token_invalid(init_resp.status_code, err):
+                logger.warning("TikTok token invalid during direct init for %s; refreshing", account_id)
+                refreshed = await self.refresh_access_token(account_id)
+                access_token = refreshed.access_token
+                refreshed_once = True
+                continue
+            if privacy_level != "SELF_ONLY" and _is_unaudited_privacy_error(err):
+                logger.warning(
+                    "TikTok Direct Post rejected privacy=%s for %s (unaudited app); retrying with SELF_ONLY",
+                    privacy_level,
+                    account_id,
+                )
+                privacy_level = "SELF_ONLY"
+                continue
+            if _is_token_invalid(init_resp.status_code, err) or _is_scope_error(err):
+                raise TikTokAuthError(
+                    f"TikTok authorization failed for Direct Post ({init_resp.status_code}): {err or init_resp.text}"
+                )
             raise TikTokAPIError(
                 f"TikTok Direct Post init failed ({init_resp.status_code}): {err or init_resp.text}"
             )
 
+        self.last_direct_privacy_level = privacy_level
         data_block = init_data.get("data", {})
         publish_id = str(data_block["publish_id"])
         upload_url = str(data_block["upload_url"])
+        logger.info(
+            "Uploading %s (%d bytes, privacy=%s) directly to TikTok for %s (publish_id=%s)",
+            video_path.name,
+            video_size,
+            privacy_level,
+            account_id,
+            publish_id,
+        )
 
         await self._upload_chunks_to_url(upload_url, video_path, video_size, ranges)
         await self.wait_until_publish_ready(access_token, publish_id)

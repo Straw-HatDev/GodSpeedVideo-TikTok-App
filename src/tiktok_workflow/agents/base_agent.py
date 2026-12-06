@@ -91,34 +91,141 @@ def align_segments_to_beat_drop(
     *,
     creative_mode: bool = False,
     account_id: str = "face_a",
+    video_duration_sec: float | None = None,
 ) -> list[VideoSegment]:
-    """Keep pre-drop footage smooth and split post-drop footage along music beats."""
-    if not segments or not beat_analysis.post_drop_beats:
+    """Slice/align monotonic mixtape segments so visual cuts land directly on audio beats."""
+    raw_grid = beat_analysis.all_beats or beat_analysis.post_drop_beats
+    if not segments or not raw_grid:
         return segments
 
-    is_monotonic = all(
-        segments[i].start_sec >= segments[i - 1].end_sec for i in range(1, len(segments))
-    )
-    max_segments = 10 if (creative_mode and not is_monotonic) else 14
-    drop_sec = float(beat_analysis.beat_drop_sec)
-    beat_grid = sorted({round(float(b), 3) for b in beat_analysis.post_drop_beats if b >= drop_sec - 0.05})
+    max_segments = 12
+    drop_sec = round(float(beat_analysis.beat_drop_sec), 3)
+    beat_grid = sorted({round(float(b), 3) for b in raw_grid if b >= 0.35})
     if not beat_grid:
-        beat_grid = [round(drop_sec, 3)]
+        beat_grid = [drop_sec]
 
-    result: list[VideoSegment] = []
+    # Normalize input segments into strictly ascending monotonic spans within [0, total_dur].
+    mono_segments: list[VideoSegment] = []
+    last_end = 0.0
+    for seg in sorted(segments, key=lambda s: s.start_sec):
+        s = max(last_end, float(seg.start_sec))
+        e = float(seg.end_sec)
+        if video_duration_sec is not None:
+            e = min(float(video_duration_sec), e)
+        if e - s >= 0.25:
+            mono_segments.append(
+                VideoSegment(
+                    start_sec=round(s, 3),
+                    end_sec=round(e, 3),
+                    zoom_factor=seg.zoom_factor,
+                    crop_x_offset=seg.crop_x_offset,
+                    reason=seg.reason,
+                    speed=max(0.85, min(1.35, float(seg.speed))),
+                    crop_y_offset=seg.crop_y_offset,
+                    effect=seg.effect if seg.effect in VALID_EFFECTS else "none",
+                )
+            )
+            last_end = e
+    if not mono_segments:
+        return segments
+
+    zooms_by_acc = {
+        "face_a": (1.14, 1.05, 1.20, 1.08),
+        "face_b": (1.26, 1.14, 1.32, 1.18),
+        "account_c": (1.22, 1.10, 1.28, 1.14),
+    }
+    xs_by_acc = {
+        "face_a": (0.04, 0.0, -0.04, 0.02),
+        "face_b": (0.0, 0.08, -0.08, 0.05),
+        "account_c": (0.06, -0.06, 0.04, -0.04),
+    }
+    fxs_by_acc = {
+        "face_a": ("none", "warm_glow", "none", "dreamy_glow"),
+        "face_b": ("vibrant_pop", "none", "cinematic_teal", "dreamy_glow", "warm_glow"),
+        "account_c": ("cinematic_teal", "none", "vibrant_pop", "none"),
+    }
+    zooms = zooms_by_acc.get(account_id, (1.18, 1.08, 1.24, 1.12))
+    xs = xs_by_acc.get(account_id, (0.04, -0.04, 0.02, -0.02))
+    fxs = fxs_by_acc.get(account_id, ("none", "vibrant_pop", "none", "cinematic_teal"))
+
+    total_source_span = sum(s.duration() for s in mono_segments)
+    total_src_end = max(s.end_sec for s in mono_segments)
+    if video_duration_sec is not None:
+        total_src_end = max(total_src_end, float(video_duration_sec))
+
+    # If the plan is a single long continuous span (e.g. fallback or full clip) and we have room,
+    # build mixtape highlight slices synced to the beat grid while staying monotonic.
+    if len(mono_segments) == 1 and mono_segments[0].duration() >= 4.0 and len(beat_grid) >= 2:
+        base = mono_segments[0]
+        target_out = min(total_src_end - base.start_sec, max(6.0, total_src_end * 0.72))
+        usable_beats = [b for b in beat_grid if 0.45 <= b <= target_out - 0.45]
+        selected_beats: list[float] = []
+        last_b = 0.0
+        for b in usable_beats:
+            if len(selected_beats) >= max_segments - 1:
+                break
+            if b - last_b >= 0.55 and target_out - b >= 0.45:
+                selected_beats.append(b)
+                last_b = b
+
+        if selected_beats:
+            out_bounds = [0.0, *selected_beats, target_out]
+            n_slices = len(out_bounds) - 1
+            extra_slack = max(0.0, (base.end_sec - base.start_sec) - target_out)
+            stride_gap = (extra_slack / max(1, n_slices - 1)) if n_slices > 1 and extra_slack >= 0.8 else 0.0
+            src_cursor = base.start_sec
+            result: list[VideoSegment] = []
+            for idx in range(n_slices):
+                slice_dur = out_bounds[idx + 1] - out_bounds[idx]
+                src_s = round(src_cursor, 3)
+                src_e = round(min(base.end_sec, src_s + slice_dur), 3)
+                if src_e - src_s < 0.25:
+                    continue
+                is_drop = abs(out_bounds[idx] - drop_sec) <= 0.25
+                is_post_drop = out_bounds[idx] >= drop_sec - 0.05
+                if idx == 0:
+                    zoom = base.zoom_factor
+                    cx = base.crop_x_offset
+                    cy = 0.0
+                    fx = "none"
+                    tag = "Mixtape beat opener"
+                else:
+                    zoom = zooms[idx % len(zooms)] + (0.06 if is_drop else 0.0)
+                    cx = xs[idx % len(xs)]
+                    cy = (-0.03 if idx % 2 else 0.03) if (creative_mode or is_post_drop) else 0.0
+                    fx = fxs[idx % len(fxs)] if (is_post_drop or creative_mode) else "none"
+                    tag = "Beat drop hit" if is_drop else f"Beat cut #{idx + 1}"
+                result.append(
+                    VideoSegment(
+                        start_sec=src_s,
+                        end_sec=src_e,
+                        zoom_factor=round(min(1.55, zoom), 3),
+                        crop_x_offset=cx,
+                        reason=tag,
+                        speed=1.0,
+                        crop_y_offset=cy,
+                        effect=fx,
+                    )
+                )
+                src_cursor = min(base.end_sec, src_e + stride_gap)
+            if result:
+                return result
+
+    # Multi-segment plan: preserve AI-selected segments while snapping/splitting internal spans to beats.
+    result = []
     out_cursor = 0.0
-    post_beat_idx = 0
+    cut_idx = 0
 
-    for seg_idx, seg in enumerate(segments):
-        speed = max(0.75, min(1.5, float(seg.speed))) if creative_mode else 1.0
+    for seg_idx, seg in enumerate(mono_segments):
+        speed = max(0.85, min(1.35, float(seg.speed)))
         seg_out_dur = seg.duration() / speed
-        if seg_out_dur < 0.2:
+        if seg_out_dur < 0.25:
             continue
         seg_out_start = out_cursor
         seg_out_end = out_cursor + seg_out_dur
         out_cursor = seg_out_end
 
-        remaining_segs = len(segments) - seg_idx - 1
+        remaining_segs = len(mono_segments) - seg_idx - 1
         budget_left = max(1, max_segments - len(result) - remaining_segs)
 
         raw_cuts = [
@@ -126,7 +233,6 @@ def align_segments_to_beat_drop(
             for b in beat_grid
             if seg_out_start + 0.45 <= b <= seg_out_end - 0.45
         ]
-        # Ensure we can accommodate up to budget_left slices inside this segment.
         chosen_cuts: list[float] = []
         last_pt = seg_out_start
         max_cuts = max(0, budget_left - 1)
@@ -143,64 +249,43 @@ def align_segments_to_beat_drop(
             sub_out_e = boundaries[b_idx + 1]
             src_s = round(seg.start_sec + (sub_out_s - seg_out_start) * speed, 3)
             src_e = round(seg.start_sec + (sub_out_e - seg_out_start) * speed, 3)
-            if src_e - src_s < 0.2:
+            if src_e - src_s < 0.25:
                 continue
 
+            is_drop = abs(sub_out_s - drop_sec) <= 0.25
             is_post_drop = sub_out_s >= drop_sec - 0.05
-            if not is_post_drop:
-                result.append(
-                    VideoSegment(
-                        start_sec=src_s,
-                        end_sec=src_e,
-                        zoom_factor=seg.zoom_factor,
-                        crop_x_offset=seg.crop_x_offset,
-                        reason=seg.reason or "Pre-drop smooth build-up",
-                        speed=speed if creative_mode else 1.0,
-                        crop_y_offset=seg.crop_y_offset if creative_mode else 0.0,
-                        effect=seg.effect if creative_mode else "none",
-                    )
-                )
+            if cut_idx == 0 and total_source_span > 0:
+                zoom = seg.zoom_factor
+                cx = seg.crop_x_offset
+                cy = seg.crop_y_offset
+                fx = seg.effect
+                tag = seg.reason or "Beat-synced opener"
             else:
-                if creative_mode:
-                    zooms = (1.26, 1.16, 1.34, 1.20)
-                    xs = (0.0, 0.08, -0.08, 0.05)
-                    ys = (-0.04, 0.04, -0.02, 0.02)
-                    fxs = ("vibrant_pop", "none", "cinematic_teal", "dreamy_glow", "warm_glow")
-                    zoom = zooms[post_beat_idx % len(zooms)]
-                    cx = xs[post_beat_idx % len(xs)]
-                    cy = ys[post_beat_idx % len(ys)]
-                    fx = fxs[post_beat_idx % len(fxs)] if seg.effect == "none" or post_beat_idx == 0 else seg.effect
-                elif account_id == "account_c":
-                    zooms = (1.22, 1.12, 1.24, 1.14)
-                    xs = (0.06, -0.06, 0.04, -0.04)
-                    zoom = zooms[post_beat_idx % len(zooms)]
-                    cx = xs[post_beat_idx % len(xs)]
-                    cy = 0.0
-                    fx = "none"
-                else:
-                    zooms = (1.14, 1.04, 1.12, 1.06)
-                    xs = (0.04, 0.0, -0.04, 0.0)
-                    zoom = zooms[post_beat_idx % len(zooms)]
-                    cx = xs[post_beat_idx % len(xs)]
-                    cy = 0.0
-                    fx = "none"
-
-                tag = "Beat drop hit" if post_beat_idx == 0 else f"Post-drop beat cut #{post_beat_idx + 1}"
-                result.append(
-                    VideoSegment(
-                        start_sec=src_s,
-                        end_sec=src_e,
-                        zoom_factor=zoom,
-                        crop_x_offset=cx,
-                        reason=tag,
-                        speed=speed if creative_mode else 1.0,
-                        crop_y_offset=cy,
-                        effect=fx,
-                    )
+                zoom = zooms[cut_idx % len(zooms)] + (0.05 if is_drop else 0.0)
+                cx = xs[cut_idx % len(xs)]
+                cy = (-0.03 if cut_idx % 2 else 0.03) if (creative_mode or is_post_drop) else 0.0
+                fx = (
+                    seg.effect
+                    if seg.effect != "none" and b_idx == 0
+                    else (fxs[cut_idx % len(fxs)] if (is_post_drop or creative_mode) else "none")
                 )
-                post_beat_idx += 1
+                tag = "Beat drop hit" if is_drop else f"Beat cut #{cut_idx + 1}"
 
-    return result or segments
+            result.append(
+                VideoSegment(
+                    start_sec=src_s,
+                    end_sec=src_e,
+                    zoom_factor=round(min(1.55, zoom), 3),
+                    crop_x_offset=cx,
+                    reason=tag,
+                    speed=speed,
+                    crop_y_offset=cy,
+                    effect=fx,
+                )
+            )
+            cut_idx += 1
+
+    return result or mono_segments
 
 
 def _normalize_hashtag(tag: str) -> str:
@@ -229,7 +314,9 @@ class AccountAgent:
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan:
+        style = "edit" if edit_style == "edit" else "standard"
         kwargs: dict[str, object] = {
             "video_path": video_path,
             "video_duration_sec": video_duration_sec,
@@ -248,6 +335,8 @@ class AccountAgent:
                 kwargs["silence_ranges"] = silence_ranges
             if accepts_var_kw or "beat_analysis" in params:
                 kwargs["beat_analysis"] = beat_analysis
+            if accepts_var_kw or "edit_style" in params:
+                kwargs["edit_style"] = style
         except (TypeError, ValueError):
             pass
 
@@ -259,6 +348,7 @@ class AccountAgent:
             constraints=constraints,
             silence_ranges=silence_ranges,
             beat_analysis=beat_analysis,
+            edit_style=style,
         )
 
     def _sanitize_plan(
@@ -270,35 +360,34 @@ class AccountAgent:
         constraints: DifferentiationConstraints | None,
         silence_ranges: list[tuple[float, float]] | None = None,
         beat_analysis: MusicBeatAnalysis | None = None,
+        edit_style: str = "standard",
     ) -> EditPlan:
         duration = max(1.0, float(video_duration_sec))
+        style = "edit" if edit_style == "edit" else "standard"
         plan.account_id = self.profile.account_id
+        plan.edit_style = style
 
-        # 1. Clamp and validate kept segments.
+        # 1. Clamp and validate kept segments (always ascending/monotonic to stay single-decoder RAM-safe).
         clean_segments: list[VideoSegment] = []
-        if self.profile.creative_mode:
-            for seg in plan.segments[:10]:
-                start = max(0.0, min(duration, float(seg.start_sec)))
-                end = max(0.0, min(duration, float(seg.end_sec)))
-                if end - start >= 0.2:
+        last_end = 0.0
+        for seg in sorted(plan.segments, key=lambda s: s.start_sec):
+            start = max(last_end, max(0.0, min(duration, float(seg.start_sec))))
+            end = max(0.0, min(duration, float(seg.end_sec)))
+            if end - start >= 0.2:
+                if style == "edit":
                     clean_segments.append(
                         VideoSegment(
                             start_sec=round(start, 3),
                             end_sec=round(end, 3),
-                            zoom_factor=round(max(1.0, min(1.65, float(seg.zoom_factor))), 3),
+                            zoom_factor=round(max(1.0, min(1.55, float(seg.zoom_factor))), 3),
                             crop_x_offset=round(max(-0.25, min(0.25, float(seg.crop_x_offset))), 3),
                             reason=seg.reason,
-                            speed=round(max(0.75, min(1.5, float(seg.speed))), 2),
+                            speed=round(max(0.85, min(1.35, float(seg.speed))), 2),
                             crop_y_offset=round(max(-0.25, min(0.25, float(seg.crop_y_offset))), 3),
                             effect=seg.effect if seg.effect in VALID_EFFECTS else "none",
                         )
                     )
-        else:
-            last_end = 0.0
-            for seg in sorted(plan.segments, key=lambda s: s.start_sec):
-                start = max(last_end, max(0.0, min(duration, float(seg.start_sec))))
-                end = max(0.0, min(duration, float(seg.end_sec)))
-                if end - start >= 0.2:
+                else:
                     clean_segments.append(
                         VideoSegment(
                             start_sec=round(start, 3),
@@ -311,7 +400,10 @@ class AccountAgent:
                             effect="none",
                         )
                     )
-                    last_end = end
+                last_end = end
+
+        if style == "edit":
+            clean_segments = clean_segments[:12]
 
         if not clean_segments:
             clean_segments = [
@@ -323,12 +415,13 @@ class AccountAgent:
                     reason="Fallback full duration segment",
                 )
             ]
-        if beat_analysis is not None:
+        if style == "edit" and beat_analysis is not None:
             clean_segments = align_segments_to_beat_drop(
                 clean_segments,
                 beat_analysis,
-                creative_mode=self.profile.creative_mode,
+                creative_mode=True,
                 account_id=self.profile.account_id,
+                video_duration_sec=duration,
             )
         plan.segments = clean_segments
 
@@ -344,27 +437,12 @@ class AccountAgent:
                 if alternatives:
                     plan.theme_id = alternatives[0]
 
-        # 3. Enforce account text_mode strictly & keep spoken-only subtitles.
-        if self.profile.text_mode == TextMode.CAPTION_ONLY:
+        # 3. Enforce edit_style text policy: Standard keeps spoken-only bottom subtitles; Edit keeps no text.
+        if style == "edit" or self.profile.text_mode == TextMode.CAPTION_ONLY:
             plan.overlays = []
             plan.subtitles = []
-        elif self.profile.text_mode == TextMode.SUBTITLES_ONLY:
-            plan.overlays = []
-            plan.subtitles = filter_spoken_subtitles(plan.subtitles, silence_ranges=silence_ranges)
         else:
-            for ov in plan.overlays:
-                if ov.position not in VALID_OVERLAY_POSITIONS:
-                    ov.position = "top_hook"
-            if not plan.overlays:
-                first = plan.segments[0]
-                plan.overlays = [
-                    TextOverlayCue(
-                        start_sec=first.start_sec,
-                        end_sec=round(min(first.end_sec, first.start_sec + 3.5), 3),
-                        text="WATCH THIS",
-                        position="top_hook",
-                    )
-                ]
+            plan.overlays = []
             plan.subtitles = filter_spoken_subtitles(plan.subtitles, silence_ranges=silence_ranges)
 
         # 4. Normalize and deduplicate hashtags while respecting negative constraints.
@@ -380,20 +458,13 @@ class AccountAgent:
                 seen.add(norm.lower())
                 clean_tags.append(norm)
 
-        if self.profile.creative_mode:
-            clean_tags = clean_tags[:8]
-            if not clean_tags:
-                clean_tags = [
-                    _normalize_hashtag(t) for t in self.profile.hashtag_pool[:5] if t.strip()
-                ]
-        else:
-            for pool_tag in self.profile.hashtag_pool:
-                if len(clean_tags) >= 5:
-                    break
-                norm = _normalize_hashtag(pool_tag)
-                if norm and norm.lower() not in avoid_tags and norm.lower() not in seen:
-                    seen.add(norm.lower())
-                    clean_tags.append(norm)
+        for pool_tag in self.profile.hashtag_pool:
+            if len(clean_tags) >= 5:
+                break
+            norm = _normalize_hashtag(pool_tag)
+            if norm and norm.lower() not in avoid_tags and norm.lower() not in seen:
+                seen.add(norm.lower())
+                clean_tags.append(norm)
         plan.hashtags = clean_tags
 
         if not plan.caption.strip():

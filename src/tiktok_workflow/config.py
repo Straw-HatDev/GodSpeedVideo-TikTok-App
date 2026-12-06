@@ -51,9 +51,6 @@ class AppSettings:
     telegram_file_base_url: str | None = None
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash"
-    gemini_image_model: str = "gemini-3.1-flash-lite-image"
-    gemini_tts_model: str = "gemini-3.8-flash-tts"
-    faceless_voice: str = "Fenrir"
     ai_provider: str = "gemini"
     enable_critic_pass: bool = True
     tiktok_client_key: str = ""
@@ -87,16 +84,17 @@ class AppSettings:
     def music_dir(self) -> Path:
         return self.data_dir / "music"
 
-    @property
-    def faceless_dir(self) -> Path:
-        return self.data_dir / "faceless"
+    def account_rendered_dir(self, account_id: str) -> Path:
+        return self.rendered_dir / account_id
 
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.raw_uploads_dir.mkdir(parents=True, exist_ok=True)
         self.rendered_dir.mkdir(parents=True, exist_ok=True)
         self.music_dir.mkdir(parents=True, exist_ok=True)
-        self.faceless_dir.mkdir(parents=True, exist_ok=True)
+        if self.accounts_config is not None:
+            for account_id in self.accounts_config.accounts:
+                self.account_rendered_dir(account_id).mkdir(parents=True, exist_ok=True)
 
     def get_timezone(self) -> tzinfo:
         return resolve_timezone(self.default_timezone)
@@ -147,15 +145,6 @@ def load_settings(accounts_path: str | Path | None = None) -> AppSettings:
         telegram_file_base_url=os.getenv("TELEGRAM_FILE_BASE_URL", "").strip() or None,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
-        gemini_image_model=(
-            os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
-            or "gemini-3.1-flash-lite-image"
-        ),
-        gemini_tts_model=(
-            os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
-            or "gemini-3.8-flash-tts"
-        ),
-        faceless_voice=os.getenv("FACELESS_VOICE", "Fenrir").strip() or "Fenrir",
         ai_provider=os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini",
         enable_critic_pass=os.getenv("ENABLE_CRITIC_PASS", "true").strip().lower()
         not in ("0", "false", "no"),

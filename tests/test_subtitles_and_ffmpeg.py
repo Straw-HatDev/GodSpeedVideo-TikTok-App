@@ -222,6 +222,7 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
                 VideoSegment(start_sec=6.0, end_sec=12.0, zoom_factor=1.12),
             ],
             music_path="data/music/lofi_beat.mp3",
+            edit_style="standard",
         )
         cmd = build_ffmpeg_command(
             source_path="raw.mp4",
@@ -235,16 +236,81 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         fc = cmd[cmd.index("-filter_complex") + 1]
         self.assertIn("-stream_loop", cmd)
         self.assertIn("data/music/lofi_beat.mp3", cmd)
-        self.assertIn("highpass=f=90,lowpass=f=12000,afftdn=nf=-25:tn=1", fc)
-        self.assertIn("equalizer=f=3000:t=q:w=1.2:g=3.5", fc)
+        self.assertIn("highpass=f=85,lowpass=f=12000,afftdn=nf=-22:tn=1", fc)
+        self.assertIn("equalizer=f=3000:t=q:w=1.2:g=3.0", fc)
         self.assertIn("acompressor=", fc)
         self.assertIn("loudnorm=I=-14", fc)
-        self.assertIn("equalizer=f=2800:t=q:w=1.0:g=-3", fc)
-        self.assertIn("[1:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:11.500", fc)
-        self.assertIn("afade=t=out", fc)
-        self.assertIn("sidechaincompress=", fc)
+        self.assertIn("loudnorm=I=-16", fc)
+        self.assertIn("aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo", fc)
+        self.assertIn("asetpts=PTS-STARTPTS,atrim=duration=11.500", fc)
+        self.assertIn("volume=0.38", fc)
+        self.assertIn("sidechaincompress=threshold=0.10:ratio=2.2", fc)
         self.assertIn("amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]", fc)
         self.assertEqual(cmd[cmd.index("-map", cmd.index("-map") + 1) + 1], "[aout]")
+
+    def test_ffmpeg_edit_mode_music_mix_and_no_subtitles(self) -> None:
+        import tempfile
+
+        plan = EditPlan(
+            account_id="face_b",
+            theme_id="bold_pop",
+            segments=[
+                VideoSegment(start_sec=0.0, end_sec=3.0, zoom_factor=1.20),
+                VideoSegment(start_sec=4.0, end_sec=8.0, zoom_factor=1.10),
+            ],
+            subtitles=[SubtitleCue(0.0, 2.0, "Should be omitted in edit mode")],
+            music_path="data/music/hype.mp3",
+            edit_style="edit",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ass_out = Path(tmp) / "edit.ass"
+            res = prepare_ass_file(
+                plan,
+                get_theme("bold_pop"),
+                ass_out,
+                self.accounts_cfg.get("face_b"),
+                has_audio=True,
+            )
+            self.assertIsNone(res)
+            self.assertFalse(ass_out.exists())
+
+            # Standard mode produces bottom black-box ASS with yellow spoken karaoke highlight
+            plan_std = EditPlan(
+                account_id="face_a",
+                theme_id="warm_cinematic",
+                segments=[VideoSegment(start_sec=0.0, end_sec=5.0)],
+                subtitles=[SubtitleCue(0.2, 2.8, "Spoken words here")],
+                edit_style="standard",
+            )
+            std_ass_out = Path(tmp) / "std.ass"
+            std_res = prepare_ass_file(
+                plan_std,
+                get_theme("warm_cinematic"),
+                std_ass_out,
+                self.accounts_cfg.get("face_a"),
+                has_audio=True,
+            )
+            self.assertIsNotNone(std_res)
+            ass_content = std_ass_out.read_text(encoding="utf-8")
+            self.assertIn("Style: KaraokeSubtitle", ass_content)
+            self.assertIn("&H0000E5FF,&H00FFFFFF,&HC0000000", ass_content)
+            self.assertIn(r"\kf", ass_content)
+
+        cmd = build_ffmpeg_command(
+            source_path="raw.mp4",
+            output_path="out_mixtape.mp4",
+            edit_plan=plan,
+            theme=get_theme("bold_pop"),
+            ass_path=Path("ignored.ass"),
+            account_profile=self.accounts_cfg.get("face_b"),
+            has_audio=True,
+            music_path="data/music/hype.mp3",
+        )
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        self.assertNotIn("ass='", fc)
+        self.assertIn("volume=0.92", fc)
+        self.assertIn("volume=0.18[orig_subtle]", fc)
+        self.assertIn("[music_main][orig_subtle]amix=inputs=2", fc)
 
     def test_ffmpeg_command_silent_source_with_music_and_nonlinear_idx(self) -> None:
         # Silent clip + music uses music directly as [aout] without anullsrc
@@ -265,8 +331,8 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         )
         fc_silent = cmd_silent[cmd_silent.index("-filter_complex") + 1]
         self.assertNotIn("anullsrc", " ".join(cmd_silent))
-        self.assertIn("[1:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:8.000", fc_silent)
-        self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11[aout]", fc_silent)
+        self.assertIn("[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=duration=8.000", fc_silent)
+        self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", fc_silent)
         self.assertIn("-shortest", cmd_silent)
         self.assertIn("[aout]", cmd_silent)
 
@@ -290,7 +356,7 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
             music_path="data/music/bed.mp3",
         )
         fc_nl = cmd_nl[cmd_nl.index("-filter_complex") + 1]
-        self.assertIn("[2:a]aformat=sample_rates=44100:channel_layouts=stereo", fc_nl)
+        self.assertIn("[2:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo", fc_nl)
 
     def test_prepare_ass_file_omits_subtitles_when_video_has_no_audio(self) -> None:
         import tempfile

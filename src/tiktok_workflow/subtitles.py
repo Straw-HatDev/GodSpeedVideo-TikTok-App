@@ -150,13 +150,13 @@ def generate_ass_subtitles(
             ),
             (
                 f"Style: BottomSubtitle,{preset.font_name},56,{preset.subtitle_primary_ass},"
-                f"&H000000FF,{preset.subtitle_outline_ass},&H80000000,-1,0,0,0,"
-                "100,100,0,0,1,4,2,2,90,160,420,1"
+                f"&H000000FF,&HC0000000,&H80000000,-1,0,0,0,"
+                "100,100,0,0,3,12,2,2,90,160,420,1"
             ),
             (
                 f"Style: KaraokeSubtitle,{preset.font_name},60,&H0000E5FF,"
-                f"&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,"
-                "100,100,0,0,1,5,2,2,90,160,420,1"
+                f"&H00FFFFFF,&HC0000000,&H80000000,-1,0,0,0,"
+                "100,100,0,0,3,14,2,2,90,160,420,1"
             ),
             "",
             "[Events]",

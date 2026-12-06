@@ -8,7 +8,6 @@ import signal
 
 from tiktok_workflow.agents import AgentOrchestrator, build_ai_provider
 from tiktok_workflow.config import AppSettings, load_settings
-from tiktok_workflow.faceless import build_faceless_generator
 from tiktok_workflow.learning import LearningEngine
 from tiktok_workflow.music import MusicLibrary
 from tiktok_workflow.scheduler import DraftScheduler
@@ -56,22 +55,12 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         accounts_config=cfg.accounts_config,
         api_key=cfg.gemini_api_key,
     )
-    faceless_generator = build_faceless_generator(
-        cfg.ai_provider,
-        api_key=cfg.gemini_api_key,
-        text_model=cfg.gemini_model,
-        image_model=cfg.gemini_image_model,
-        tts_model=cfg.gemini_tts_model,
-        default_voice=cfg.faceless_voice,
-    )
     orchestrator = AgentOrchestrator(
         accounts_config=cfg.accounts_config,
         ai_provider=ai_provider,
         storage=storage,
         rendered_dir=cfg.rendered_dir,
         learning_engine=learning_engine,
-        faceless_generator=faceless_generator,
-        faceless_dir=cfg.faceless_dir,
     )
     tiktok_client = TikTokClient(
         client_key=cfg.tiktok_client_key,
@@ -88,6 +77,7 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         timezone_name=cfg.default_timezone,
         learning_engine=learning_engine,
         music_library=music_library,
+        public_base_url=cfg.public_base_url,
     )
     bot = TelegramWorkflowBot(
         settings=cfg,
@@ -104,6 +94,7 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         max_retries=cfg.max_job_retries,
         learning_engine=learning_engine,
         preferred_privacy=cfg.tiktok_privacy_level,
+        public_base_url=cfg.public_base_url,
     )
     bot.scheduler = scheduler
     web_app = create_web_app(

@@ -8,7 +8,7 @@ import math
 import re
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
@@ -140,21 +140,23 @@ class MusicLibrary:
 
 @dataclass(frozen=True, slots=True)
 class MusicBeatAnalysis:
-    """Detected hook/chorus beat drop timestamp and post-drop beat grid for an audio track."""
+    """Detected hook/chorus beat drop timestamp and beat grids for an audio track."""
 
     beat_drop_sec: float
     post_drop_beats: list[float]
     bpm: float
     duration_sec: float
+    all_beats: list[float] = field(default_factory=list)
 
 
 def analyze_pcm_beats(
     pcm_bytes: bytes,
     *,
     sample_rate: int = 8000,
-    min_cut_interval_sec: float = 0.65,
+    min_cut_interval_sec: float = 0.55,
+    target_duration_sec: float | None = None,
 ) -> MusicBeatAnalysis | None:
-    """Detect the song's main beat drop / chorus surge and post-drop beat timestamps from mono s16le PCM."""
+    """Detect the song's main beat drop / chorus surge and beat timestamps from mono s16le PCM."""
     usable_len = (len(pcm_bytes) // 2) * 2
     if usable_len < sample_rate * 2 * 3:
         return None
@@ -192,13 +194,19 @@ def analyze_pcm_beats(
         diff_bass = max(0.0, bass[i] - bass[i - 1])
         flux.append(diff_rms + 1.5 * diff_bass)
 
-    # Detect the strongest pre-drop -> post-drop sustained energy + bass surge.
+    # Detect the strongest pre-drop -> post-drop sustained energy + bass surge within playable span.
     win = max(1, int(round(1.5 / hop_sec)))
     start_idx = max(win, int(round(1.5 / hop_sec)))
-    end_idx = min(n_frames - win, int(round(35.0 / hop_sec)))
+    max_search_sec = (
+        min(35.0, max(3.0, float(target_duration_sec) * 0.65))
+        if target_duration_sec is not None and target_duration_sec > 3.0
+        else 35.0
+    )
+    end_idx = min(n_frames - win, int(round(max_search_sec / hop_sec)))
 
     best_score = 0.0
-    drop_idx = min(n_frames - 1, int(round(min(duration_sec * 0.25, 4.0) / hop_sec)))
+    fallback_drop_sec = min(duration_sec * 0.25, max_search_sec * 0.5, 4.0)
+    drop_idx = min(n_frames - 1, int(round(fallback_drop_sec / hop_sec)))
 
     if end_idx > start_idx:
         for i in range(start_idx, end_idx):
@@ -219,15 +227,16 @@ def analyze_pcm_beats(
             s_hi = min(n_frames, drop_idx + snap_rad + 1)
             drop_idx = max(range(s_lo, s_hi), key=lambda idx: flux[idx])
         else:
-            drop_idx = min(n_frames - 1, int(round(min(duration_sec * 0.25, 4.0) / hop_sec)))
+            drop_idx = min(n_frames - 1, int(round(fallback_drop_sec / hop_sec)))
 
     beat_drop_sec = round(drop_idx * hop_sec, 3)
 
-    # Adaptive local onset peak picking starting from the drop.
+    # Adaptive local onset peak picking across the full track (from 0.4s onward).
     half_win = max(4, int(round(1.0 / hop_sec)))
     min_raw_gap = max(1, int(round(0.35 / hop_sec)))
+    scan_start_idx = max(1, int(round(0.4 / hop_sec)))
     raw_peaks: list[int] = []
-    for i in range(max(1, drop_idx), max(1, n_frames - 3)):
+    for i in range(scan_start_idx, max(1, n_frames - 3)):
         f_val = flux[i]
         if f_val <= 0.0:
             continue
@@ -235,7 +244,7 @@ def analyze_pcm_beats(
         nbr_hi = min(n_frames, i + 4)
         if f_val < max(flux[nbr_lo:nbr_hi]):
             continue
-        win_lo = max(drop_idx, i - half_win)
+        win_lo = max(scan_start_idx, i - half_win)
         win_hi = min(n_frames, i + half_win + 1)
         seg = flux[win_lo:win_hi]
         local_mean = sum(seg) / len(seg)
@@ -266,13 +275,36 @@ def analyze_pcm_beats(
         period = 0.5
     bpm = round(60.0 / period, 1)
 
+    all_beats: list[float] = []
+    for t in raw_times:
+        if t < 0.4:
+            continue
+        if not all_beats or (t - all_beats[-1]) >= min_cut_interval_sec:
+            all_beats.append(t)
+    if beat_drop_sec >= 0.4 and all(abs(b - beat_drop_sec) >= 0.25 for b in all_beats):
+        all_beats.append(beat_drop_sec)
+        all_beats.sort()
+
+    step = period if period >= min_cut_interval_sec else period * 2.0
+    if len(all_beats) < 4:
+        anchor = all_beats[-1] if all_beats else beat_drop_sec
+        cursor = anchor + step
+        while cursor < duration_sec - 0.3 and len(all_beats) < 64:
+            all_beats.append(round(cursor, 3))
+            cursor += step
+        # Also backfill pre-anchor beats if needed
+        back_cursor = anchor - step
+        while back_cursor >= 0.45 and len(all_beats) < 64:
+            all_beats.append(round(back_cursor, 3))
+            back_cursor -= step
+        all_beats = sorted(set(all_beats))
+
     post_drop_beats: list[float] = [beat_drop_sec]
     for t in raw_times:
         if t >= beat_drop_sec + min_cut_interval_sec and (t - post_drop_beats[-1]) >= min_cut_interval_sec:
             post_drop_beats.append(t)
 
     if len(post_drop_beats) < 4:
-        step = period if period >= min_cut_interval_sec else period * 2.0
         cursor = post_drop_beats[-1] + step
         while cursor < duration_sec - 0.3 and len(post_drop_beats) < 64:
             post_drop_beats.append(round(cursor, 3))
@@ -283,6 +315,7 @@ def analyze_pcm_beats(
         post_drop_beats=post_drop_beats,
         bpm=bpm,
         duration_sec=round(duration_sec, 3),
+        all_beats=all_beats,
     )
 
 
@@ -290,6 +323,7 @@ def analyze_music_beats(
     music_path: str | Path,
     *,
     max_duration_sec: float = 90.0,
+    target_duration_sec: float | None = None,
 ) -> MusicBeatAnalysis | None:
     """Decode up to max_duration_sec of an audio file via FFmpeg and detect its beat drop & beats."""
     cmd = [
@@ -313,6 +347,10 @@ def analyze_music_beats(
         proc = subprocess.run(cmd, capture_output=True, timeout=30)
         if proc.returncode != 0 or not proc.stdout:
             return None
-        return analyze_pcm_beats(proc.stdout, sample_rate=8000)
+        return analyze_pcm_beats(
+            proc.stdout,
+            sample_rate=8000,
+            target_duration_sec=target_duration_sec,
+        )
     except (FileNotFoundError, subprocess.SubprocessError, ValueError):
         return None
