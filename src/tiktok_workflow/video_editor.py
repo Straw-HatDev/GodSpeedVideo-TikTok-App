@@ -383,8 +383,10 @@ def prepare_ass_file(
     theme: ThemePreset,
     ass_path: str | Path,
     account_profile: AccountProfile,
+    *,
+    has_audio: bool = True,
 ) -> Path | None:
-    """Write .ass overlays/subtitles respecting account text_mode."""
+    """Write .ass overlays/subtitles respecting account text_mode and spoken-audio presence."""
     if account_profile.text_mode == TextMode.CAPTION_ONLY:
         return None
     overlays = (
@@ -392,7 +394,7 @@ def prepare_ass_file(
         if account_profile.text_mode == TextMode.OVERLAYS_AND_SUBTITLES
         else []
     )
-    subtitles = edit_plan.subtitles
+    subtitles = edit_plan.subtitles if has_audio else []
     if not overlays and not subtitles:
         return None
 
@@ -424,8 +426,14 @@ async def render_video(
     out.parent.mkdir(parents=True, exist_ok=True)
     theme = get_theme(edit_plan.theme_id)
     ass_target = out.with_suffix(".ass")
-    prepared_ass = prepare_ass_file(edit_plan, theme, ass_target, account_profile)
     has_audio = probe_has_audio(source_path)
+    prepared_ass = prepare_ass_file(
+        edit_plan,
+        theme,
+        ass_target,
+        account_profile,
+        has_audio=has_audio,
+    )
 
     music_file: Path | None = None
     if edit_plan.music_path:

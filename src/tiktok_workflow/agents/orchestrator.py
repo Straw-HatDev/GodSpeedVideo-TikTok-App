@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tiktok_workflow.agents.ai_provider import AIProvider, DifferentiationConstraints
-from tiktok_workflow.agents.base_agent import AccountAgent
+from tiktok_workflow.agents.base_agent import AccountAgent, align_segments_to_beat_drop
 from tiktok_workflow.config import AccountsConfig
 from tiktok_workflow.faceless import (
     FacelessGenerator,
@@ -26,8 +26,9 @@ from tiktok_workflow.models import (
     VideoJob,
     utc_now,
 )
+from tiktok_workflow.music import analyze_music_beats
 from tiktok_workflow.storage import WorkflowStorage
-from tiktok_workflow.video_editor import detect_silences, render_video
+from tiktok_workflow.video_editor import detect_silences, probe_has_audio, render_video
 
 if TYPE_CHECKING:
     from tiktok_workflow.learning import LearningEngine
@@ -99,6 +100,7 @@ class AgentOrchestrator:
         video_duration_sec: float,
         base_scheduled_at: str | None = None,
         theme_override: str | None = None,
+        music_path: str | None = None,
         stagger: bool = True,
     ) -> list[tuple[EditPlan, str]]:
         """Generate differentiated (EditPlan, scheduled_at_iso) pairs for target accounts."""
@@ -108,6 +110,11 @@ class AgentOrchestrator:
         silence_ranges = (
             await asyncio.to_thread(detect_silences, video_path)
             if video_path.exists()
+            else None
+        )
+        beat_analysis = (
+            await asyncio.to_thread(analyze_music_beats, Path(music_path))
+            if music_path and Path(music_path).exists()
             else None
         )
 
@@ -147,6 +154,7 @@ class AgentOrchestrator:
                 constraints=constraints,
                 playbook_context=playbook_ctx,
                 silence_ranges=silence_ranges,
+                beat_analysis=beat_analysis,
             )
 
             sched_dt = base_dt
@@ -258,7 +266,14 @@ class AgentOrchestrator:
             video_duration_sec=video_duration_sec,
             base_scheduled_at=base_scheduled_at,
             theme_override=theme_override,
+            music_path=music_path,
             stagger=stagger,
+        )
+
+        source_has_audio = (
+            await asyncio.to_thread(probe_has_audio, source_video_path)
+            if source_video_path.exists()
+            else True
         )
 
         self.rendered_dir.mkdir(parents=True, exist_ok=True)
@@ -266,6 +281,8 @@ class AgentOrchestrator:
 
         for plan, sched_iso in planned:
             plan.music_path = music_path
+            if not source_has_audio:
+                plan.subtitles = []
             job_id = uuid.uuid4().hex[:12]
             output_path = self.rendered_dir / f"{batch_id}_{plan.account_id}_{job_id}.mp4"
             profile = self.accounts_config.get(plan.account_id)
@@ -443,6 +460,15 @@ class AgentOrchestrator:
         else:
             plan_edit = EditPlan.from_dict(payload)
             plan_edit.music_path = new_music_path
+            if new_music_path and Path(new_music_path).exists():
+                beat_analysis = await asyncio.to_thread(analyze_music_beats, Path(new_music_path))
+                if beat_analysis is not None:
+                    plan_edit.segments = align_segments_to_beat_drop(
+                        plan_edit.segments,
+                        beat_analysis,
+                        creative_mode=profile.creative_mode,
+                        account_id=profile.account_id,
+                    )
             if render:
                 await render_video(
                     source_path=Path(job.source_video_path),

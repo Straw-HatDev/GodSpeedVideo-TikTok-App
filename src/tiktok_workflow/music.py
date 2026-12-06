@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
+import math
 import re
+import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,3 +136,183 @@ class MusicLibrary:
             candidate = self.music_dir / f"{sanitized}_{counter}{ext}"
             counter += 1
         return candidate
+
+
+@dataclass(frozen=True, slots=True)
+class MusicBeatAnalysis:
+    """Detected hook/chorus beat drop timestamp and post-drop beat grid for an audio track."""
+
+    beat_drop_sec: float
+    post_drop_beats: list[float]
+    bpm: float
+    duration_sec: float
+
+
+def analyze_pcm_beats(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 8000,
+    min_cut_interval_sec: float = 0.65,
+) -> MusicBeatAnalysis | None:
+    """Detect the song's main beat drop / chorus surge and post-drop beat timestamps from mono s16le PCM."""
+    usable_len = (len(pcm_bytes) // 2) * 2
+    if usable_len < sample_rate * 2 * 3:
+        return None
+
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable_len])
+    total_samples = len(samples)
+    frame_size = max(1, sample_rate // 40)  # 25 ms frames
+    n_frames = total_samples // frame_size
+    if n_frames < 120:
+        return None
+
+    hop_sec = frame_size / float(sample_rate)
+    duration_sec = total_samples / float(sample_rate)
+
+    rms: list[float] = []
+    bass: list[float] = []
+    lp = 0.0
+    alpha = 0.14
+    for f_idx in range(n_frames):
+        base = f_idx * frame_size
+        sum_sq = 0.0
+        bass_sq = 0.0
+        for j in range(base, base + frame_size):
+            val = samples[j] / 32768.0
+            lp = lp + alpha * (val - lp)
+            sum_sq += val * val
+            bass_sq += lp * lp
+        rms.append(math.sqrt(sum_sq / frame_size))
+        bass.append(math.sqrt(bass_sq / frame_size))
+
+    flux: list[float] = [0.0]
+    for i in range(1, n_frames):
+        diff_rms = max(0.0, rms[i] - rms[i - 1])
+        diff_bass = max(0.0, bass[i] - bass[i - 1])
+        flux.append(diff_rms + 1.5 * diff_bass)
+
+    # Detect the strongest pre-drop -> post-drop sustained energy + bass surge.
+    win = max(1, int(round(1.5 / hop_sec)))
+    start_idx = max(win, int(round(1.5 / hop_sec)))
+    end_idx = min(n_frames - win, int(round(35.0 / hop_sec)))
+
+    best_score = 0.0
+    drop_idx = min(n_frames - 1, int(round(min(duration_sec * 0.25, 4.0) / hop_sec)))
+
+    if end_idx > start_idx:
+        for i in range(start_idx, end_idx):
+            prev_e = sum(rms[i - win : i]) / win
+            next_e = sum(rms[i : i + win]) / win
+            prev_b = sum(bass[i - win : i]) / win
+            next_b = sum(bass[i : i + win]) / win
+            score = max(0.0, next_e - prev_e) * (next_e / (prev_e + 0.015)) + 0.6 * max(
+                0.0, next_b - prev_b
+            ) * (next_b / (prev_b + 0.015))
+            if score > best_score:
+                best_score = score
+                drop_idx = i
+
+        if best_score > 1e-4:
+            snap_rad = max(1, int(round(0.25 / hop_sec)))
+            s_lo = max(1, drop_idx - snap_rad)
+            s_hi = min(n_frames, drop_idx + snap_rad + 1)
+            drop_idx = max(range(s_lo, s_hi), key=lambda idx: flux[idx])
+        else:
+            drop_idx = min(n_frames - 1, int(round(min(duration_sec * 0.25, 4.0) / hop_sec)))
+
+    beat_drop_sec = round(drop_idx * hop_sec, 3)
+
+    # Adaptive local onset peak picking starting from the drop.
+    half_win = max(4, int(round(1.0 / hop_sec)))
+    min_raw_gap = max(1, int(round(0.35 / hop_sec)))
+    raw_peaks: list[int] = []
+    for i in range(max(1, drop_idx), max(1, n_frames - 3)):
+        f_val = flux[i]
+        if f_val <= 0.0:
+            continue
+        nbr_lo = max(0, i - 3)
+        nbr_hi = min(n_frames, i + 4)
+        if f_val < max(flux[nbr_lo:nbr_hi]):
+            continue
+        win_lo = max(drop_idx, i - half_win)
+        win_hi = min(n_frames, i + half_win + 1)
+        seg = flux[win_lo:win_hi]
+        local_mean = sum(seg) / len(seg)
+        var = sum((x - local_mean) ** 2 for x in seg) / len(seg)
+        local_std = math.sqrt(var)
+        if f_val > local_mean + 0.85 * local_std:
+            if not raw_peaks or (i - raw_peaks[-1]) >= min_raw_gap:
+                raw_peaks.append(i)
+
+    raw_times = [round(idx * hop_sec, 3) for idx in raw_peaks]
+
+    # Estimate dominant BPM from inter-peak intervals folded into [0.38s, 0.90s].
+    folded: list[float] = []
+    for k in range(1, len(raw_times)):
+        delta = raw_times[k] - raw_times[k - 1]
+        if delta <= 0.05:
+            continue
+        while delta < 0.38:
+            delta *= 2.0
+        while delta > 0.90:
+            delta *= 0.5
+        folded.append(delta)
+
+    if folded:
+        folded.sort()
+        period = folded[len(folded) // 2]
+    else:
+        period = 0.5
+    bpm = round(60.0 / period, 1)
+
+    post_drop_beats: list[float] = [beat_drop_sec]
+    for t in raw_times:
+        if t >= beat_drop_sec + min_cut_interval_sec and (t - post_drop_beats[-1]) >= min_cut_interval_sec:
+            post_drop_beats.append(t)
+
+    if len(post_drop_beats) < 4:
+        step = period if period >= min_cut_interval_sec else period * 2.0
+        cursor = post_drop_beats[-1] + step
+        while cursor < duration_sec - 0.3 and len(post_drop_beats) < 64:
+            post_drop_beats.append(round(cursor, 3))
+            cursor += step
+
+    return MusicBeatAnalysis(
+        beat_drop_sec=beat_drop_sec,
+        post_drop_beats=post_drop_beats,
+        bpm=bpm,
+        duration_sec=round(duration_sec, 3),
+    )
+
+
+def analyze_music_beats(
+    music_path: str | Path,
+    *,
+    max_duration_sec: float = 90.0,
+) -> MusicBeatAnalysis | None:
+    """Decode up to max_duration_sec of an audio file via FFmpeg and detect its beat drop & beats."""
+    cmd = [
+        "ffmpeg",
+        "-threads",
+        "2",
+        "-i",
+        str(music_path),
+        "-t",
+        f"{max_duration_sec:.2f}",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "8000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        return analyze_pcm_beats(proc.stdout, sample_rate=8000)
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+        return None

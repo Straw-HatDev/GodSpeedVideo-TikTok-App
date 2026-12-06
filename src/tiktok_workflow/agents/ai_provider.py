@@ -16,6 +16,7 @@ from tiktok_workflow.models import (
     TextOverlayCue,
     VideoSegment,
 )
+from tiktok_workflow.music import MusicBeatAnalysis
 
 
 @dataclass(slots=True)
@@ -294,6 +295,7 @@ class GeminiVideoAIProvider:
         constraints: DifferentiationConstraints | None = None,
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
+        beat_analysis: MusicBeatAnalysis | None = None,
     ) -> EditPlan:
         return await asyncio.to_thread(
             self._plan_edit_sync,
@@ -304,6 +306,7 @@ class GeminiVideoAIProvider:
             constraints=constraints,
             playbook_context=playbook_context,
             silence_ranges=silence_ranges,
+            beat_analysis=beat_analysis,
         )
 
     def _plan_edit_sync(
@@ -316,6 +319,7 @@ class GeminiVideoAIProvider:
         constraints: DifferentiationConstraints | None = None,
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
+        beat_analysis: MusicBeatAnalysis | None = None,
     ) -> EditPlan:
         import logging
         import time
@@ -384,6 +388,7 @@ class GeminiVideoAIProvider:
                 constraints=constraints,
                 playbook_context=playbook_context,
                 silence_ranges=silence_ranges,
+                beat_analysis=beat_analysis,
             )
 
             model_name = account.ai_model or self.model
@@ -411,6 +416,7 @@ class GeminiVideoAIProvider:
                         constraints=constraints,
                         playbook_context=playbook_context,
                         silence_ranges=silence_ranges,
+                        beat_analysis=beat_analysis,
                     )
                     critic_resp = client.models.generate_content(
                         model=self.critic_model,
@@ -448,11 +454,18 @@ class GeminiVideoAIProvider:
         constraints: DifferentiationConstraints | None,
         playbook_context: str,
         silence_ranges: list[tuple[float, float]] | None,
+        beat_analysis: MusicBeatAnalysis | None = None,
     ) -> str:
         silence_str = (
             ", ".join(f"{s:.2f}s-{e:.2f}s" for s, e in silence_ranges)
             if silence_ranges
             else "None detected"
+        )
+        beat_note = (
+            f"Music beat drop at {beat_analysis.beat_drop_sec:.2f}s (~{beat_analysis.bpm:.0f} BPM); "
+            "keep pre-drop smooth and align post-drop cuts to beats.\n"
+            if beat_analysis is not None
+            else ""
         )
         memory_block = playbook_context.strip() or "No prior learned playbook yet."
         return (
@@ -460,12 +473,15 @@ class GeminiVideoAIProvider:
             f"Source duration: {video_duration_sec:.2f}s | text_mode: {account.text_mode.value} | "
             f"creative_mode: {account.creative_mode} | theme_override: {theme_override or 'auto'}\n"
             f"Detected audio silences to trim around: {silence_str}\n"
+            f"{beat_note}"
             f"{memory_block}\n\n"
             "Inspect the draft JSON below and return a polished, strictly valid EditPlan JSON:\n"
             "1. Ensure the first 2 seconds hook immediately (trim any leading silence or dead air).\n"
-            "2. Keep subtitle cues punchy (<= 7 words per cue) and matching spoken dialogue.\n"
-            "3. Strictly honor learned creator preferences, avoid patterns, and differentiation constraints.\n"
-            "4. Keep valid timestamps within [0, duration]; do not invent unseen speech.\n\n"
+            "2. SPOKEN-ONLY SUBTITLES: Only keep subtitles where a person is actively speaking. "
+            "Remove ANY subtitle for music, lyrics, singing, humming, [music], ♪, or silent spans.\n"
+            "3. Keep subtitle cues punchy (<= 7 words per cue) and matching spoken dialogue.\n"
+            "4. Strictly honor learned creator preferences, avoid patterns, and differentiation constraints.\n"
+            "5. Keep valid timestamps within [0, duration]; do not invent unseen speech.\n\n"
             f"Draft EditPlan JSON:\n{draft_plan_json}\n"
         )
 
@@ -478,6 +494,7 @@ class GeminiVideoAIProvider:
         constraints: DifferentiationConstraints | None,
         playbook_context: str = "",
         silence_ranges: list[tuple[float, float]] | None = None,
+        beat_analysis: MusicBeatAnalysis | None = None,
     ) -> str:
         theme_rule = (
             f"Use exact theme_id '{theme_override}'."
@@ -504,6 +521,31 @@ class GeminiVideoAIProvider:
                 f"Detected silent pauses in audio (cut these out cleanly unless intentionally holding tension): {formatted}\n"
                 f"</DETECTED_SILENCES>\n"
             )
+        beat_block = ""
+        if beat_analysis is not None:
+            beats_preview = ", ".join(f"{b:.2f}s" for b in beat_analysis.post_drop_beats[:16])
+            beat_block = (
+                f"\n<MUSIC_BEAT_MAP>\n"
+                f"Detected song beat drop / chorus entry at {beat_analysis.beat_drop_sec:.2f}s "
+                f"(~{beat_analysis.bpm:.0f} BPM).\n"
+                f"Post-drop beat cut timestamps (output timeline): {beats_preview}\n"
+                "CRITICAL VIRAL EDIT PACING: Keep the opening smooth and engaging BEFORE the beat drop "
+                f"({beat_analysis.beat_drop_sec:.2f}s), hit a decisive cut right ON the beat drop, "
+                "and match subsequent cuts/zooms/FX to the post-drop beat timestamps.\n"
+                "</MUSIC_BEAT_MAP>\n"
+            )
+        else:
+            beat_block = (
+                "\n<BEAT_DROP_CUT_GUIDANCE>\n"
+                "If the source clip has background music with a hook/chorus/beat drop, keep cuts smooth "
+                "before the drop and sync rapid rhythmic cuts to the beats only AFTER the beat drop.\n"
+                "</BEAT_DROP_CUT_GUIDANCE>\n"
+            )
+        spoken_only_rule = (
+            "CRITICAL SPOKEN-ONLY SUBTITLES: Only generate subtitles when someone is actively speaking. "
+            "NEVER generate subtitles for background music, song lyrics, singing, humming, [music], ♪, "
+            "or silent/instrumental moments. If no one speaks in the video, return subtitles: []."
+        )
         memory_block = f"\n{playbook_context.strip()}\n" if playbook_context.strip() else ""
 
         if account.creative_mode:
@@ -514,21 +556,21 @@ class GeminiVideoAIProvider:
                 f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
                 "You have COMPLETE, UNLIMITED CREATIVE FREEDOM to transform this raw clip into a scroll-stopping, "
                 "high-retention TikTok edit that feels crafted by a top-1% human video editor.\n"
-                f"{silence_block}{memory_block}\n"
+                f"{silence_block}{beat_block}{memory_block}\n"
                 "Creative Toolkit & Rules:\n"
                 f"- {theme_rule}\n"
                 f"- Nonlinear Storytelling: You are encouraged to re-order segments within [0, {video_duration_sec:.2f}]! "
-                "Start with a 1.5–3s cold-open climax/reaction hook from later in the clip if stronger, use rapid rhythm cuts, "
-                "pattern interrupts, or dramatic punchline replays (keep total segments <= 10).\n"
+                "Start with a 1.5–3s cold-open climax/reaction hook from later in the clip if stronger, use rapid rhythm cuts "
+                "(matched to the beat after the beat drop), pattern interrupts, or dramatic punchline replays (keep total segments <= 10).\n"
                 "- Dynamic Framing & Camera Motion: Vary zoom_factor (1.0–1.65) and crop_x_offset / crop_y_offset (-0.25 to 0.25) "
                 "between cuts for energy and visual rhythm.\n"
                 "- Speed Ramps & Visual FX: Use speed (0.75 slow-mo emphasis up to 1.5 fast-forward montage, 1.0 normal) and "
                 "per-segment effect ('none', 'bw_noir', 'dreamy_glow', 'mirror', 'vibrant_pop', 'vintage_film', 'warm_glow', 'cinematic_teal') "
                 "tastefully on punchlines, transitions, or flashbacks to maximize retention without feeling random.\n"
                 "- Kinetic Overlays & Subtitles: Craft bold, punchy overlays using 'top_hook', 'center_impact', or 'lower_callout' "
-                "with source-video timestamps AND crisp, accurate bottom-screen spoken subtitles (3–6 words per cue).\n"
+                "with source-video timestamps AND crisp bottom-screen spoken subtitles (3–6 words per cue).\n"
+                f"- {spoken_only_rule}\n"
                 "- Write an unforgettable, native TikTok caption and any relevant hashtags (no restrictions).\n"
-                "- Preserve original voice audio (do NOT add music; user picks trending sound in TikTok Drafts).\n"
                 f"Differentiation constraints:\n{diff_block}\n"
             )
 
@@ -540,12 +582,13 @@ class GeminiVideoAIProvider:
         elif account.text_mode == TextMode.SUBTITLES_ONLY:
             text_rule = (
                 "CRITICAL: text_mode is 'subtitles_only'. Return an EMPTY list for overlays ([]). "
-                "Generate accurate bottom-of-video spoken subtitles in short 3-6 word chunks using source-video timestamps."
+                f"{spoken_only_rule} Generate accurate bottom-of-video spoken subtitles in short 3-6 word chunks "
+                "using source-video timestamps."
             )
         else:
             text_rule = (
                 "text_mode is 'overlays_and_subtitles'. Generate punchy top-screen hook overlays "
-                "AND accurate word-grouped subtitles for spoken dialogue using source-video timestamps."
+                f"AND {spoken_only_rule} using source-video timestamps."
             )
 
         return (
@@ -554,8 +597,7 @@ class GeminiVideoAIProvider:
             f"Tone: {account.tone}\n"
             f"Cutting style: {account.cutting_style} | Framing bias: {account.framing_bias}\n"
             f"Total source video duration: {video_duration_sec:.2f} seconds.\n"
-            f"Keep original voice audio intact (do NOT suggest adding background music; user picks trending sounds in TikTok Drafts).\n"
-            f"{silence_block}{memory_block}\n"
+            f"{silence_block}{beat_block}{memory_block}\n"
             f"Rules:\n"
             f"- Trim dead air, stumbles, awkward pauses, and bad takes into clean ascending jump-cut segments within [0, {video_duration_sec:.2f}].\n"
             f"- Keep speed=1.0, crop_y_offset=0.0, and effect='none' on every segment.\n"

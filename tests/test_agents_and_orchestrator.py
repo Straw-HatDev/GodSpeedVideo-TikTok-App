@@ -13,6 +13,8 @@ from tiktok_workflow.agents import (
     DifferentiationConstraints,
     RuleBasedAIProvider,
 )
+from tiktok_workflow.agents.ai_provider import GeminiVideoAIProvider
+from tiktok_workflow.agents.base_agent import align_segments_to_beat_drop, filter_spoken_subtitles
 from tiktok_workflow.config import load_accounts_config
 from tiktok_workflow.models import (
     AccountProfile,
@@ -22,6 +24,7 @@ from tiktok_workflow.models import (
     TextOverlayCue,
     VideoSegment,
 )
+from tiktok_workflow.music import MusicBeatAnalysis, analyze_pcm_beats
 from tiktok_workflow.storage import WorkflowStorage
 
 
@@ -282,6 +285,99 @@ class AgentsAndOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.segments[0].end_sec, 6.0)
         self.assertEqual(plan.segments[1].start_sec, 6.0)
         self.assertEqual(plan.segments[1].end_sec, 10.0)
+
+    async def test_filter_spoken_subtitles_and_no_fake_subtitles_when_silent(self) -> None:
+        raw_cues = [
+            SubtitleCue(0.0, 1.5, "♪ Oh baby yeah ♪"),
+            SubtitleCue(1.5, 3.0, "[upbeat music]"),
+            SubtitleCue(3.0, 4.5, "(instrumental)"),
+            SubtitleCue(4.5, 6.0, "Here is the real spoken line."),
+            SubtitleCue(6.2, 8.0, "Ghost words during silence"),
+        ]
+        filtered = filter_spoken_subtitles(raw_cues, silence_ranges=[(6.0, 8.2)])
+        self.assertEqual([c.text for c in filtered], ["Here is the real spoken line."])
+
+        class SilentClipProvider:
+            async def plan_edit(self, **kwargs):
+                return EditPlan(
+                    account_id="face_b",
+                    theme_id="bold_pop",
+                    segments=[VideoSegment(0.0, 8.0)],
+                    overlays=[TextOverlayCue(0.0, 3.0, "HOOK")],
+                    subtitles=[],
+                    caption="Caption should never leak into subtitles",
+                    hashtags=["#fyp"],
+                )
+
+        agent = AccountAgent(
+            profile=self.accounts_cfg.get("face_b"),
+            ai_provider=SilentClipProvider(),
+        )
+        plan = await agent.generate_plan(video_path=Path("silent.mp4"), video_duration_sec=8.0)
+        self.assertEqual(plan.subtitles, [])
+
+    def test_analyze_pcm_beats_and_align_segments_after_beat_drop(self) -> None:
+        import array
+        import math
+
+        sr = 8000
+        total_sec = 10.0
+        total_samples = int(sr * total_sec)
+        samples = array.array("h", [0] * total_samples)
+
+        # Quiet ambient intro 0..4.0s, loud kick/bass drop at 4.0s with 80 BPM (0.75s) beats
+        for i in range(total_samples):
+            t = i / sr
+            if t < 4.0:
+                val = 0.03 * math.sin(2 * math.pi * 220 * t)
+            else:
+                beat_pos = (t - 4.0) % 0.75
+                kick = math.exp(-beat_pos * 18.0) * math.sin(2 * math.pi * 75 * t)
+                pad = 0.25 * math.sin(2 * math.pi * 110 * t)
+                val = 0.85 * kick + pad
+            samples[i] = max(-32767, min(32767, int(val * 32767)))
+
+        analysis = analyze_pcm_beats(samples.tobytes(), sample_rate=sr, min_cut_interval_sec=0.65)
+        self.assertIsNotNone(analysis)
+        assert analysis is not None
+        self.assertGreaterEqual(analysis.beat_drop_sec, 3.5)
+        self.assertLessEqual(analysis.beat_drop_sec, 4.5)
+        self.assertGreaterEqual(len(analysis.post_drop_beats), 4)
+        for b in analysis.post_drop_beats:
+            self.assertGreaterEqual(b, analysis.beat_drop_sec)
+
+        # Verify all 3 agents keep pre-drop smooth and match cuts to beats after beat_drop_sec
+        base_seg = [VideoSegment(start_sec=0.0, end_sec=10.0, zoom_factor=1.02)]
+        for acc_id, creative in (("face_a", False), ("account_c", False), ("face_b", True)):
+            aligned = align_segments_to_beat_drop(
+                base_seg,
+                analysis,
+                creative_mode=creative,
+                account_id=acc_id,
+            )
+            self.assertGreater(len(aligned), 2)
+            self.assertEqual(aligned[0].start_sec, 0.0)
+            self.assertAlmostEqual(aligned[0].end_sec, analysis.beat_drop_sec, places=2)
+            self.assertAlmostEqual(aligned[1].start_sec, analysis.beat_drop_sec, places=2)
+            self.assertEqual(aligned[1].reason, "Beat drop hit")
+
+        # Verify prompt injects beat map + spoken-only subtitle rule
+        provider = GeminiVideoAIProvider(api_key="k", enable_critic=False)
+        prompt = provider._build_prompt(
+            video_duration_sec=10.0,
+            account=self.accounts_cfg.get("face_a"),
+            theme_override=None,
+            constraints=None,
+            beat_analysis=MusicBeatAnalysis(
+                beat_drop_sec=4.0,
+                post_drop_beats=[4.0, 4.75, 5.5, 6.25],
+                bpm=80.0,
+                duration_sec=10.0,
+            ),
+        )
+        self.assertIn("<MUSIC_BEAT_MAP>", prompt)
+        self.assertIn("4.00s", prompt)
+        self.assertIn("SPOKEN-ONLY SUBTITLES", prompt)
 
 
 if __name__ == "__main__":

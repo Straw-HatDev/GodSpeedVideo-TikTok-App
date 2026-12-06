@@ -125,6 +125,10 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                         f"sched:{session.session_id}:direct_8h",
                     ],
                 )
+                bottom_labels = [btn.text for btn in menu3.buttons[-1]]
+                self.assertEqual(bottom_labels, ["⏰ Account in 4h", "⏰ Account in 8h"])
+                for lbl in bottom_labels:
+                    self.assertNotIn("Post to", lbl)
 
                 # Step 4: Pick Post to Account in 4h
                 fixed_now = datetime(2026, 12, 6, 11, 0, tzinfo=timezone.utc)

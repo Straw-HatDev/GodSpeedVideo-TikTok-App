@@ -405,8 +405,8 @@ class MenuEngine:
                 [MenuButton("📥 Send to Drafts Now", f"sched:{sid}:draft")],
                 [MenuButton("🚀 Post to Account Now", f"sched:{sid}:direct")],
                 [
-                    MenuButton("⏰ Post to Account in 4h", f"sched:{sid}:direct_4h"),
-                    MenuButton("⏰ Post to Account in 8h", f"sched:{sid}:direct_8h"),
+                    MenuButton("⏰ Account in 4h", f"sched:{sid}:direct_4h"),
+                    MenuButton("⏰ Account in 8h", f"sched:{sid}:direct_8h"),
                 ],
             ],
         )

@@ -21,7 +21,11 @@ from tiktok_workflow.subtitles import (
     remap_cues_to_segments,
 )
 from tiktok_workflow.themes import get_theme
-from tiktok_workflow.video_editor import build_ffmpeg_command, escape_ffmpeg_filter_path
+from tiktok_workflow.video_editor import (
+    build_ffmpeg_command,
+    escape_ffmpeg_filter_path,
+    prepare_ass_file,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -287,6 +291,27 @@ class SubtitlesAndFFmpegTests(unittest.TestCase):
         )
         fc_nl = cmd_nl[cmd_nl.index("-filter_complex") + 1]
         self.assertIn("[2:a]aformat=sample_rates=44100:channel_layouts=stereo", fc_nl)
+
+    def test_prepare_ass_file_omits_subtitles_when_video_has_no_audio(self) -> None:
+        import tempfile
+
+        plan = EditPlan(
+            account_id="face_a",
+            theme_id="warm_cinematic",
+            segments=[VideoSegment(start_sec=0.0, end_sec=6.0)],
+            subtitles=[SubtitleCue(0.0, 2.5, "Should not render on muted video")],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ass_out = Path(tmp) / "muted.ass"
+            res = prepare_ass_file(
+                plan,
+                get_theme("warm_cinematic"),
+                ass_out,
+                self.accounts_cfg.get("face_a"),
+                has_audio=False,
+            )
+            self.assertIsNone(res)
+            self.assertFalse(ass_out.exists())
 
 
 if __name__ == "__main__":
