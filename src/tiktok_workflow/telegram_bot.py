@@ -165,15 +165,19 @@ class TelegramWorkflowBot:
             return
 
         connected = set(self.storage.list_connected_accounts())
+        direct_scope_enabled = "video.publish" in self.settings.tiktok_oauth_scope
         lines = ["Managed TikTok Accounts:\n"]
         for acc_id, prof in self.settings.accounts_config.accounts.items():
             tok = self.storage.get_oauth_token(acc_id)
             if tok is not None:
-                direct_note = (
-                    "Ready (video.publish)"
-                    if "video.publish" in tok.scope
-                    else "Drafts only — reconnect link below for Direct Post (video.publish)"
-                )
+                if "video.publish" in tok.scope:
+                    direct_note = "Ready (Drafts + Direct Post)"
+                elif direct_scope_enabled:
+                    direct_note = (
+                        "Drafts ready — reconnect link below for Direct Post (video.publish)"
+                    )
+                else:
+                    direct_note = "Drafts/Inbox ready (video.upload)"
                 status = f"Connected | {direct_note}"
             else:
                 status = "Connected" if acc_id in connected else "Not connected"
@@ -184,6 +188,11 @@ class TelegramWorkflowBot:
                 f"  Status: {status}\n"
                 f"  Connect OAuth: {auth_link}"
             )
+        lines.append(
+            f"Active OAuth scope: {self.settings.tiktok_oauth_scope}\n"
+            "Note: Direct Post requires enabling Direct Post (video.publish) in the "
+            "TikTok Developer Portal and setting TIKTOK_OAUTH_SCOPE=video.upload,video.publish."
+        )
         await update.effective_message.reply_text("\n\n".join(lines))
 
     async def _cmd_status(self, update: Any, context: Any) -> None:

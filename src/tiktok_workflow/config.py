@@ -56,7 +56,7 @@ class AppSettings:
     tiktok_client_key: str = ""
     tiktok_client_secret: str = ""
     tiktok_redirect_uri: str = "http://localhost:8080/auth/tiktok/callback"
-    tiktok_oauth_scope: str = "video.upload,video.publish"
+    tiktok_oauth_scope: str = "video.upload"
     tiktok_privacy_level: str = "PUBLIC_TO_EVERYONE"
     public_base_url: str = "http://localhost:8080"
     host: str = "0.0.0.0"
@@ -152,8 +152,8 @@ def load_settings(accounts_path: str | Path | None = None) -> AppSettings:
         tiktok_client_secret=os.getenv("TIKTOK_CLIENT_SECRET", "").strip(),
         tiktok_redirect_uri=os.getenv("TIKTOK_REDIRECT_URI", default_redirect).strip(),
         tiktok_oauth_scope=(
-            os.getenv("TIKTOK_OAUTH_SCOPE", "video.upload,video.publish").strip()
-            or "video.upload,video.publish"
+            os.getenv("TIKTOK_OAUTH_SCOPE", "video.upload").strip()
+            or "video.upload"
         ),
         tiktok_privacy_level=(
             os.getenv("TIKTOK_PRIVACY_LEVEL", "PUBLIC_TO_EVERYONE").strip()

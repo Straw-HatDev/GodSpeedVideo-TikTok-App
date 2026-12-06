@@ -193,10 +193,17 @@ class DraftScheduler:
                                 Path(job.rendered_video_path),
                             )
                             target_status = JobStatus.SENT_TO_INBOX
-                            fallback_note = (
-                                "Delivered to TikTok Drafts because this account lacks 'video.publish' "
-                                f"(Direct Post) permission. Reconnect: {self._auth_start_url(job.account_id)}"
-                            )
+                            if "video.publish" in getattr(self.tiktok_client, "oauth_scope", ""):
+                                fallback_note = (
+                                    "Delivered to TikTok Drafts because this account lacks 'video.publish' "
+                                    f"(Direct Post) permission. Reconnect: {self._auth_start_url(job.account_id)}"
+                                )
+                            else:
+                                fallback_note = (
+                                    "Delivered to TikTok Drafts because this account lacks 'video.publish' "
+                                    "(Direct Post) permission. Enable Direct Post in TikTok Developer Portal "
+                                    f"and reconnect once enabled: {self._auth_start_url(job.account_id)}?direct=true"
+                                )
                         else:
                             publish_id = await self.tiktok_client.upload_video_direct(
                                 job.account_id,

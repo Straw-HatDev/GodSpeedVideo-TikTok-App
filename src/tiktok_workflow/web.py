@@ -118,13 +118,15 @@ def start_tiktok_oauth_flow(
     accounts_config: AccountsConfig,
     storage: WorkflowStorage,
     tiktok_client: TikTokClient,
+    direct: bool = False,
 ) -> str:
     """Validate account_id, persist CSRF state, and return the TikTok authorize URL."""
     accounts_config.get(account_id)  # raises KeyError if unknown
     state = secrets.token_urlsafe(24)
     expires_at = (utc_now() + timedelta(minutes=15)).isoformat()
     storage.save_oauth_state(state=state, account_id=account_id, expires_at=expires_at)
-    return tiktok_client.build_authorize_url(state=state)
+    scope = "video.upload,video.publish" if direct else None
+    return tiktok_client.build_authorize_url(state=state, scope=scope)
 
 
 async def complete_tiktok_oauth_callback(
@@ -176,13 +178,17 @@ def create_web_app(
         return build_health_payload(storage)
 
     @app.get("/auth/tiktok/start/{account_id}")
-    async def auth_start(account_id: str) -> RedirectResponse:
+    async def auth_start(
+        account_id: str,
+        direct: bool = Query(default=False),
+    ) -> RedirectResponse:
         try:
             url = start_tiktok_oauth_flow(
                 account_id=account_id,
                 accounts_config=accounts_config,
                 storage=storage,
                 tiktok_client=tiktok_client,
+                direct=direct,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -190,9 +196,26 @@ def create_web_app(
 
     @app.get("/auth/tiktok/callback", response_class=HTMLResponse)
     async def auth_callback(
-        code: str = Query(...),
-        state: str = Query(...),
+        code: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+        error_description: str | None = Query(default=None),
     ) -> HTMLResponse:
+        if error or not code or not state:
+            safe_err = html.escape(error or "missing_oauth_parameters")
+            safe_desc = html.escape(
+                error_description
+                or "Authorization did not return a code/state. Check that requested scopes are enabled in the TikTok Developer Portal."
+            )
+            return HTMLResponse(
+                f"<html><body><h2>TikTok OAuth Error</h2>"
+                f"<p><strong>Error:</strong> <code>{safe_err}</code></p>"
+                f"<p>{safe_desc}</p>"
+                f"<p>If the error mentions <code>scope</code>, ensure <code>video.upload</code> "
+                f"(and <code>video.publish</code> if using Direct Post) is enabled for your app "
+                f"in the TikTok Developer Portal.</p></body></html>",
+                status_code=400,
+            )
         try:
             result = await complete_tiktok_oauth_callback(
                 code=code,

@@ -195,14 +195,19 @@ class TikTokClient:
 
     def build_authorize_url(self, state: str, scope: str | None = None) -> str:
         """Build the TikTok OAuth v2 authorization URL for a creator account."""
+        raw_scope = scope or self.oauth_scope
+        normalized_scope = ",".join(
+            part.strip() for part in raw_scope.split(",") if part.strip()
+        )
         params = urlencode(
             {
                 "client_key": self.client_key,
-                "scope": scope or self.oauth_scope,
+                "scope": normalized_scope,
                 "response_type": "code",
                 "redirect_uri": self.redirect_uri,
                 "state": state,
-            }
+            },
+            safe=",",
         )
         return f"{TIKTOK_AUTH_URL}?{params}"
 

@@ -342,8 +342,9 @@ class MenuEngine:
                 )
             elif job.publish_target == PublishTarget.DIRECT and "video.publish" not in tok.scope:
                 oauth_warn = (
-                    f"\n  ⚠️ Missing video.publish scope (will fall back to Drafts). "
-                    f"Reconnect for Direct Post: {self._auth_start_url(job.account_id)}"
+                    "\n  ⚠️ Missing video.publish scope (will fall back to Drafts). "
+                    "Enable Direct Post in TikTok Developer Portal + set "
+                    "TIKTOK_OAUTH_SCOPE=video.upload,video.publish to post directly."
                 )
             lines.append(
                 f"• {profile.short_label} [{theme_name} | {style_label}]\n"

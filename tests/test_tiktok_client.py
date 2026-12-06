@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
-from tiktok_workflow.config import load_accounts_config
+from tiktok_workflow.config import load_accounts_config, load_settings
 from tiktok_workflow.models import OAuthTokenRecord, utc_now
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import (
@@ -458,6 +460,57 @@ class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(storage.get_oauth_token("face_a").access_token, "act_fresh")
                 self.assertEqual(transport.calls[3]["json_body"]["post_info"]["privacy_level"], "PUBLIC_TO_EVERYONE")
                 self.assertEqual(transport.calls[4]["json_body"]["post_info"]["privacy_level"], "SELF_ONLY")
+            finally:
+                storage.close()
+
+    def test_oauth_scope_normalization_literal_commas_and_default_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = WorkflowStorage(Path(tmp) / "workflow.db")
+            try:
+                accounts_cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                client = TikTokClient(
+                    client_key="ck_test",
+                    client_secret="cs_test",
+                    redirect_uri="https://example.com/auth/tiktok/callback",
+                    storage=storage,
+                    transport=RecordingTransport([]),
+                )
+
+                # 1. Whitespace-trimmed scopes keep literal comma (no %2C)
+                custom_url = client.build_authorize_url(
+                    "state_123",
+                    scope="video.upload, video.publish ",
+                )
+                self.assertIn("scope=video.upload,video.publish&", custom_url)
+                self.assertNotIn("%2C", custom_url.split("redirect_uri=")[0])
+
+                # 2. start_tiktok_oauth_flow defaults to video.upload (Drafts), direct=True adds video.publish
+                default_url = start_tiktok_oauth_flow(
+                    account_id="face_a",
+                    accounts_config=accounts_cfg,
+                    storage=storage,
+                    tiktok_client=client,
+                )
+                self.assertIn("scope=video.upload&", default_url)
+                self.assertNotIn("video.publish", default_url)
+
+                direct_url = start_tiktok_oauth_flow(
+                    account_id="face_a",
+                    accounts_config=accounts_cfg,
+                    storage=storage,
+                    tiktok_client=client,
+                    direct=True,
+                )
+                self.assertIn("scope=video.upload,video.publish&", direct_url)
+                self.assertNotIn("%2C", direct_url.split("redirect_uri=")[0])
+
+                # 3. load_settings defaults tiktok_oauth_scope to video.upload when unset
+                env_without_scope = {
+                    k: v for k, v in os.environ.items() if k != "TIKTOK_OAUTH_SCOPE"
+                }
+                with patch.dict(os.environ, env_without_scope, clear=True):
+                    settings = load_settings(PROJECT_ROOT / "config" / "accounts.json")
+                    self.assertEqual(settings.tiktok_oauth_scope, "video.upload")
             finally:
                 storage.close()
 
