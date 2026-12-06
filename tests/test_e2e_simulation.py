@@ -433,6 +433,46 @@ class EndToEndSimulationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 storage.close()
 
+    def test_telegram_bot_build_application_registers_handlers(self) -> None:
+        try:
+            import telegram  # noqa: F401
+        except ImportError:
+            self.skipTest("python-telegram-bot not installed")
+
+        from tiktok_workflow.telegram_bot import TelegramWorkflowBot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+            settings = AppSettings(
+                data_dir=tmp_path,
+                accounts_config=cfg,
+                telegram_bot_token="123456:TESTTOKEN",
+                telegram_allowed_user_ids={1},
+            )
+            storage = WorkflowStorage(settings.db_path)
+            try:
+                orchestrator = AgentOrchestrator(
+                    accounts_config=cfg,
+                    ai_provider=RuleBasedAIProvider(),
+                    storage=storage,
+                    rendered_dir=settings.rendered_dir,
+                )
+                menu = MenuEngine(
+                    storage=storage,
+                    accounts_config=cfg,
+                    orchestrator=orchestrator,
+                )
+                bot = TelegramWorkflowBot(
+                    settings=settings,
+                    storage=storage,
+                    menu_engine=menu,
+                )
+                app = bot.build_application()
+                self.assertGreater(len(app.handlers.get(0, [])), 5)
+            finally:
+                storage.close()
+
 
 if __name__ == "__main__":
     unittest.main()

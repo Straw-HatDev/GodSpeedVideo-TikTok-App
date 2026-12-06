@@ -83,14 +83,11 @@ class TelegramWorkflowBot:
         app.add_handler(
             MessageHandler(filters.VIDEO | filters.Document.VIDEO, self._handle_video_message)
         )
-        audio_doc_ext = filters.Document.FileExtension(
-            "mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"
-        )
+        audio_filter = filters.AUDIO | filters.VOICE | filters.Document.AUDIO
+        for ext in ("mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"):
+            audio_filter = audio_filter | filters.Document.FileExtension(ext)
         app.add_handler(
-            MessageHandler(
-                filters.AUDIO | filters.VOICE | filters.Document.AUDIO | audio_doc_ext,
-                self._handle_audio_message,
-            )
+            MessageHandler(audio_filter, self._handle_audio_message)
         )
         app.add_handler(MessageHandler(filters.PHOTO, self._handle_photo_message))
         app.add_handler(CallbackQueryHandler(self._handle_callback))
