@@ -57,6 +57,13 @@ class WorkflowStorage:
                     expires_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS upload_tokens (
+                    token TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS video_jobs (
                     job_id TEXT PRIMARY KEY,
                     batch_id TEXT NOT NULL,
@@ -224,6 +231,64 @@ class WorkflowStorage:
             if row is None or str(row["expires_at"]) < now_val:
                 return None
             return str(row["account_id"])
+
+    def save_upload_token(
+        self,
+        token: str,
+        chat_id: int,
+        user_id: int,
+        expires_at: str,
+        *,
+        now_iso: str | None = None,
+    ) -> None:
+        """Persist a short-lived private web-upload token bound to a Telegram chat and user."""
+        now_val = now_iso or utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM upload_tokens WHERE expires_at < ?", (now_val,))
+            self._conn.execute(
+                """
+                INSERT INTO upload_tokens (token, chat_id, user_id, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    chat_id=excluded.chat_id,
+                    user_id=excluded.user_id,
+                    expires_at=excluded.expires_at
+                """,
+                (token, int(chat_id), int(user_id), expires_at),
+            )
+
+    def get_upload_token(
+        self,
+        token: str,
+        now_iso: str | None = None,
+    ) -> tuple[int, int] | None:
+        """Validate an upload token non-destructively, returning (chat_id, user_id) if active."""
+        now_val = now_iso or utc_now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT chat_id, user_id, expires_at FROM upload_tokens WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if row is None or str(row["expires_at"]) < now_val:
+                return None
+            return (int(row["chat_id"]), int(row["user_id"]))
+
+    def consume_upload_token(
+        self,
+        token: str,
+        now_iso: str | None = None,
+    ) -> tuple[int, int] | None:
+        """Atomically consume an upload token once, returning (chat_id, user_id) if valid."""
+        now_val = now_iso or utc_now_iso()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT chat_id, user_id, expires_at FROM upload_tokens WHERE token = ?",
+                (token,),
+            ).fetchone()
+            self._conn.execute("DELETE FROM upload_tokens WHERE token = ?", (token,))
+            if row is None or str(row["expires_at"]) < now_val:
+                return None
+            return (int(row["chat_id"]), int(row["user_id"]))
 
     def save_oauth_token(self, token: OAuthTokenRecord) -> None:
         """Insert or atomically replace an account's TikTok OAuth tokens (handles rotation)."""

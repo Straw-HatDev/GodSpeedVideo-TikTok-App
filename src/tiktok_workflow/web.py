@@ -2,15 +2,227 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
+import json
+import logging
 import secrets
+import uuid
 from datetime import timedelta
-from typing import Any
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import unquote
 
 from tiktok_workflow.config import AccountsConfig
 from tiktok_workflow.models import JobStatus, utc_now
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import TikTokClient
+from tiktok_workflow.video_editor import probe_video_duration
+
+logger = logging.getLogger(__name__)
+
+MAX_WEB_UPLOAD_BYTES: int = 250 * 1024 * 1024
+ALLOWED_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v", ".webm", ".mkv"})
+
+
+def sanitize_video_extension(filename: str | None) -> str:
+    """Return a safe lowercase video file extension from a client-supplied filename."""
+    if not filename:
+        return ".mp4"
+    ext = Path(unquote(filename).strip()).suffix.lower()
+    if ext in ALLOWED_VIDEO_EXTENSIONS:
+        return ext
+    return ".mp4"
+
+
+def create_upload_link(
+    *,
+    chat_id: int,
+    user_id: int,
+    storage: WorkflowStorage,
+    public_base_url: str,
+    ttl_minutes: int = 30,
+) -> str:
+    """Create a 30-minute private browser upload URL linked to a Telegram chat."""
+    token = secrets.token_urlsafe(24)
+    expires_at = (utc_now() + timedelta(minutes=ttl_minutes)).isoformat()
+    storage.save_upload_token(
+        token=token,
+        chat_id=chat_id,
+        user_id=user_id,
+        expires_at=expires_at,
+    )
+    base = public_base_url.rstrip("/")
+    return f"{base}/upload/{token}" if base else f"/upload/{token}"
+
+
+def build_upload_page_html(token: str, max_mb: int = 250) -> str:
+    """Return a mobile-friendly HTML page for uploading >20 MB videos straight to Railway."""
+    json_token = json.dumps(token).replace("<", "\\u003c")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Upload Video — TikTok AI Workflow</title>
+  <style>
+    *{{box-sizing:border-box}}
+    body{{margin:0;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;min-height:100vh;display:flex;align-items:center;justify-content:center}}
+    .card{{width:100%;max-width:460px;background:#1e293b;border:1px solid #334155;border-radius:18px;padding:24px;box-shadow:0 20px 45px rgba(0,0,0,.35)}}
+    h1{{margin:0 0 8px;font-size:22px}}
+    p{{margin:0 0 18px;color:#cbd5e1;font-size:15px;line-height:1.5}}
+    label.picker{{display:block;border:2px dashed #475569;border-radius:14px;padding:22px 16px;text-align:center;cursor:pointer;background:#0f172a;margin-bottom:14px}}
+    label.picker strong{{display:block;font-size:16px;margin-bottom:4px;color:#38bdf8}}
+    label.picker span{{font-size:13px;color:#94a3b8;word-break:break-word}}
+    input[type=file]{{display:none}}
+    button{{width:100%;padding:14px;border:none;border-radius:12px;font-size:16px;font-weight:700;background:#2563eb;color:#fff;cursor:pointer}}
+    button:disabled{{opacity:.55;cursor:not-allowed}}
+    .bar-wrap{{display:none;margin-top:16px;background:#0f172a;border-radius:999px;height:14px;overflow:hidden;border:1px solid #334155}}
+    .bar{{height:100%;width:0%;background:linear-gradient(90deg,#38bdf8,#22c55e);transition:width .15s linear}}
+    .status{{margin-top:12px;font-size:14px;line-height:1.45;color:#cbd5e1;min-height:20px}}
+    .status.ok{{color:#4ade80;font-weight:600}}
+    .status.err{{color:#f87171;font-weight:600}}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Upload Large Video</h1>
+    <p>Send any clip up to {max_mb} MB directly from your phone. Your editing menu will appear in Telegram automatically.</p>
+    <label class="picker" for="fileInput">
+      <strong>Tap to choose a video</strong>
+      <span id="fileName">MP4, MOV, M4V, WebM, or MKV</span>
+    </label>
+    <input id="fileInput" type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv">
+    <button id="uploadBtn" type="button" disabled>Upload Video</button>
+    <div id="barWrap" class="bar-wrap"><div id="bar" class="bar"></div></div>
+    <div id="status" class="status"></div>
+  </div>
+  <script>
+    const TOKEN = {json_token};
+    const MAX_BYTES = {int(max_mb) * 1024 * 1024};
+    const fileInput = document.getElementById("fileInput");
+    const fileNameEl = document.getElementById("fileName");
+    const uploadBtn = document.getElementById("uploadBtn");
+    const barWrap = document.getElementById("barWrap");
+    const bar = document.getElementById("bar");
+    const statusEl = document.getElementById("status");
+    let chosenFile = null;
+
+    fileInput.addEventListener("change", () => {{
+      const f = fileInput.files && fileInput.files[0];
+      statusEl.className = "status";
+      statusEl.textContent = "";
+      if (!f) {{
+        chosenFile = null;
+        fileNameEl.textContent = "MP4, MOV, M4V, WebM, or MKV";
+        uploadBtn.disabled = true;
+        return;
+      }}
+      const mb = (f.size / (1024 * 1024)).toFixed(1);
+      fileNameEl.textContent = f.name + " (" + mb + " MB)";
+      if (f.size > MAX_BYTES) {{
+        chosenFile = null;
+        uploadBtn.disabled = true;
+        statusEl.className = "status err";
+        statusEl.textContent = "That file is " + mb + " MB (limit is {max_mb} MB).";
+        return;
+      }}
+      chosenFile = f;
+      uploadBtn.disabled = false;
+    }});
+
+    uploadBtn.addEventListener("click", () => {{
+      if (!chosenFile) return;
+      uploadBtn.disabled = true;
+      fileInput.disabled = true;
+      barWrap.style.display = "block";
+      bar.style.width = "0%";
+      statusEl.className = "status";
+      statusEl.textContent = "Uploading... keep this page open until it hits 100%.";
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/upload/" + encodeURIComponent(TOKEN), true);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-Upload-Filename", encodeURIComponent(chosenFile.name || "video.mp4"));
+
+      xhr.upload.onprogress = (e) => {{
+        if (!e.lengthComputable) return;
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        const sentMb = (e.loaded / (1024 * 1024)).toFixed(1);
+        const totMb = (e.total / (1024 * 1024)).toFixed(1);
+        bar.style.width = pct + "%";
+        statusEl.textContent = pct === 100
+          ? "Upload complete! Starting your Telegram session..."
+          : "Uploading " + pct + "% (" + sentMb + " / " + totMb + " MB)";
+      }};
+
+      xhr.onload = () => {{
+        if (xhr.status >= 200 && xhr.status < 300) {{
+          bar.style.width = "100%";
+          statusEl.className = "status ok";
+          statusEl.textContent = "Uploaded! Return to Telegram now — your editing menu is waiting.";
+        }} else {{
+          uploadBtn.disabled = false;
+          fileInput.disabled = false;
+          statusEl.className = "status err";
+          let detail = "Upload failed (" + xhr.status + ").";
+          try {{
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed && parsed.detail) detail = parsed.detail;
+          }} catch (_) {{}}
+          statusEl.textContent = detail;
+        }}
+      }};
+
+      xhr.onerror = () => {{
+        uploadBtn.disabled = false;
+        fileInput.disabled = false;
+        statusEl.className = "status err";
+        statusEl.textContent = "Network error while uploading. Please try again.";
+      }};
+
+      xhr.send(chosenFile);
+    }});
+  </script>
+</body>
+</html>"""
+
+
+async def complete_web_video_upload(
+    *,
+    token: str,
+    raw_path: Path,
+    storage: WorkflowStorage,
+    menu_engine: Any,
+    send_menu_callback: Callable[[int, Any], Awaitable[None]] | None = None,
+    probe_duration: Callable[[Path], float] | None = None,
+) -> dict[str, Any]:
+    """Consume the single-use upload token, create a MenuEngine session, and notify Telegram."""
+    claimed = storage.consume_upload_token(token)
+    if claimed is None:
+        raw_path.unlink(missing_ok=True)
+        raise ValueError("Invalid or expired upload link. Run /upload in Telegram for a fresh link.")
+
+    chat_id, user_id = claimed
+    if probe_duration is not None:
+        duration_sec = float(probe_duration(raw_path))
+    else:
+        duration_sec = await asyncio.to_thread(probe_video_duration, raw_path, 30.0)
+
+    session, response = menu_engine.start_video_session(
+        chat_id=chat_id,
+        user_id=user_id,
+        source_video_path=raw_path,
+        video_duration_sec=duration_sec,
+    )
+    if send_menu_callback is not None:
+        await send_menu_callback(chat_id, response)
+
+    return {
+        "status": "ok",
+        "session_id": session.session_id,
+        "duration_sec": round(float(duration_sec), 2),
+    }
 
 
 def build_home_html() -> str:
@@ -154,9 +366,13 @@ def create_web_app(
     storage: WorkflowStorage,
     accounts_config: AccountsConfig,
     tiktok_client: TikTokClient,
+    raw_uploads_dir: Path | None = None,
+    menu_engine: Any = None,
+    send_menu_callback: Callable[[int, Any], Awaitable[None]] | None = None,
+    max_upload_bytes: int = MAX_WEB_UPLOAD_BYTES,
 ) -> Any:
     """Create the FastAPI application (lazy-imports FastAPI for stdlib-safe tests)."""
-    from fastapi import FastAPI, HTTPException, Query
+    from fastapi import FastAPI, HTTPException, Query, Request
     from fastapi.responses import HTMLResponse, RedirectResponse
 
     app = FastAPI(title="TikTok Multi-Agent Workflow", version="0.1.0")
@@ -234,5 +450,85 @@ def create_web_app(
             f"TikTok Drafts / Inbox uploads (scope: {safe_scope}).</p>"
             f"<p>You can close this tab and return to Telegram.</p></body></html>"
         )
+
+    @app.get("/upload/{token}", response_class=HTMLResponse)
+    async def upload_form(token: str) -> HTMLResponse:
+        if storage.get_upload_token(token) is None:
+            return HTMLResponse(
+                "<html><body style='font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px'>"
+                "<h2>Upload Link Expired or Invalid</h2>"
+                "<p>Send <code>/upload</code> in your Telegram bot chat to get a fresh private upload link.</p>"
+                "</body></html>",
+                status_code=403,
+            )
+        max_mb = max(1, max_upload_bytes // (1024 * 1024))
+        return HTMLResponse(build_upload_page_html(token, max_mb=max_mb))
+
+    @app.post("/upload/{token}")
+    async def upload_video(token: str, request: Request) -> dict[str, Any]:
+        if storage.get_upload_token(token) is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid or expired upload link. Run /upload in Telegram for a fresh link.",
+            )
+        if raw_uploads_dir is None or menu_engine is None:
+            raise HTTPException(status_code=503, detail="Web upload handler is not configured.")
+
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw:
+            try:
+                if int(content_length_raw) > max_upload_bytes:
+                    max_mb = max(1, max_upload_bytes // (1024 * 1024))
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Video exceeds the {max_mb} MB upload limit.",
+                    )
+            except ValueError:
+                pass
+
+        ext = sanitize_video_extension(request.headers.get("x-upload-filename"))
+        raw_uploads_dir.mkdir(parents=True, exist_ok=True)
+        raw_path = raw_uploads_dir / f"{uuid.uuid4().hex[:12]}{ext}"
+
+        total_bytes = 0
+        try:
+            with raw_path.open("wb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Video exceeds the {max(1, max_upload_bytes // (1024 * 1024))} MB upload limit.",
+                        )
+                    fh.write(chunk)
+        except HTTPException:
+            raw_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)
+            logger.exception("Web upload stream failed")
+            raise HTTPException(status_code=500, detail=f"Upload interrupted: {exc}") from exc
+
+        if total_bytes == 0:
+            raw_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Empty upload payload.")
+
+        try:
+            return await complete_web_video_upload(
+                token=token,
+                raw_path=raw_path,
+                storage=storage,
+                menu_engine=menu_engine,
+                send_menu_callback=send_menu_callback,
+            )
+        except ValueError as exc:
+            raw_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)
+            logger.exception("Failed finishing web video upload")
+            raise HTTPException(status_code=500, detail=f"Failed to start video session: {exc}") from exc
 
     return app

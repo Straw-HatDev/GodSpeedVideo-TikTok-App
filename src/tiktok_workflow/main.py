@@ -101,6 +101,9 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         storage=storage,
         accounts_config=cfg.accounts_config,
         tiktok_client=tiktok_client,
+        raw_uploads_dir=cfg.raw_uploads_dir,
+        menu_engine=menu_engine,
+        send_menu_callback=bot.send_menu if cfg.telegram_bot_token else None,
     )
 
     import uvicorn

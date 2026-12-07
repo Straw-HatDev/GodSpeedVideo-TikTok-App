@@ -15,6 +15,7 @@ from tiktok_workflow.models import JobStatus, SessionStep, utc_now
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_menus import MenuEngine, MenuResponse
 from tiktok_workflow.video_editor import probe_video_duration
+from tiktok_workflow.web import create_upload_link
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ class TelegramWorkflowBot:
 
         app = builder.build()
         app.add_handler(CommandHandler("start", self._cmd_start))
+        app.add_handler(CommandHandler("upload", self._cmd_upload))
         app.add_handler(CommandHandler("accounts", self._cmd_accounts))
         app.add_handler(CommandHandler("status", self._cmd_status))
         app.add_handler(CommandHandler("brain", self._cmd_brain))
@@ -124,6 +126,16 @@ class TelegramWorkflowBot:
             parse_mode="HTML",
         )
 
+    async def send_menu(self, chat_id: int, response: MenuResponse) -> None:
+        """Push an interactive MenuEngine message (e.g., after a browser upload finishes)."""
+        if self.application is None:
+            return
+        await self.application.bot.send_message(
+            chat_id=chat_id,
+            text=response.text,
+            reply_markup=_to_inline_markup(response),
+        )
+
     async def _guard(self, update: Any) -> bool:
         user = getattr(update, "effective_user", None)
         uid = getattr(user, "id", None)
@@ -153,8 +165,24 @@ class TelegramWorkflowBot:
             "For every clip, the AI automatically chooses the best visual theme per account, and you pick:\n"
             "• Standard — cuts to talking/showing moments, adds bottom black-box subtitles with yellow spoken highlight, plus your music\n"
             "• Edit — TikTok-style mixtape edit where video cuts match the audio beats\n\n"
-            "You can also send any MP3/M4A/WAV audio file anytime to save it to your music library.\n\n"
-            "Commands: /accounts | /status | /brain | /perf | /music | /cancel"
+            "You can also send any MP3/M4A/WAV audio file anytime to save it to your music library.\n"
+            "For large clips over 20 MB, tap /upload for a direct browser upload link (up to 250 MB).\n\n"
+            "Commands: /upload | /accounts | /status | /brain | /perf | /music | /cancel"
+        )
+
+    async def _cmd_upload(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        link = create_upload_link(
+            chat_id=update.effective_chat.id,
+            user_id=update.effective_user.id,
+            storage=self.storage,
+            public_base_url=self.settings.public_base_url,
+        )
+        await update.effective_message.reply_text(
+            "Tap this private upload link (expires in 30 minutes, up to 250 MB):\n"
+            f"{link}\n\n"
+            "Pick the video on your phone and submit — your editing menu will appear right here as soon as it finishes."
         )
 
     async def _cmd_accounts(self, update: Any, context: Any) -> None:
@@ -373,11 +401,17 @@ class TelegramWorkflowBot:
             await tg_file.download_to_drive(custom_path=str(raw_path))
         except BadRequest as exc:
             if "too big" in str(exc).lower():
+                link = create_upload_link(
+                    chat_id=update.effective_chat.id,
+                    user_id=update.effective_user.id,
+                    storage=self.storage,
+                    public_base_url=self.settings.public_base_url,
+                )
                 await message.reply_text(
-                    "That video exceeds Telegram's 20 MB cloud Bot API download limit.\n"
-                    "To handle full-size >20 MB phone clips, run the included `telegram-bot-api` "
-                    "container (`docker compose --profile large-files up -d`) and set "
-                    "`TELEGRAM_API_BASE_URL` in `.env`."
+                    "That video exceeds Telegram's 20 MB download limit.\n"
+                    "Tap this private upload link (valid 30 min, up to 250 MB) to send it straight to your server:\n"
+                    f"{link}\n\n"
+                    "As soon as it finishes uploading, your editing menu will pop up right here."
                 )
                 return
             raise
@@ -490,14 +524,28 @@ class TelegramWorkflowBot:
             for job in response.jobs:
                 rendered = Path(job.rendered_video_path)
                 if rendered.exists():
-                    with rendered.open("rb") as fh:
-                        await context.bot.send_video(
+                    try:
+                        with rendered.open("rb") as fh:
+                            await context.bot.send_video(
+                                chat_id=chat_id,
+                                video=fh,
+                                caption=f"Preview: {self._account_label(job.account_id)} ({job.theme_id})",
+                                supports_streaming=True,
+                                write_timeout=120,
+                                read_timeout=120,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not send Telegram video preview for job %s: %s",
+                            job.job_id,
+                            exc,
+                        )
+                        await context.bot.send_message(
                             chat_id=chat_id,
-                            video=fh,
-                            caption=f"Preview: {self._account_label(job.account_id)} ({job.theme_id})",
-                            supports_streaming=True,
-                            write_timeout=120,
-                            read_timeout=120,
+                            text=(
+                                f"Rendered {self._account_label(job.account_id)} ({job.theme_id}), "
+                                "but the preview exceeded Telegram's send limit — it is still ready to approve below."
+                            ),
                         )
         await context.bot.send_message(
             chat_id=chat_id,

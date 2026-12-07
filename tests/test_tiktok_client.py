@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from tiktok_workflow.agents import AgentOrchestrator, RuleBasedAIProvider
 from tiktok_workflow.config import load_accounts_config, load_settings
 from tiktok_workflow.models import OAuthTokenRecord, utc_now
 from tiktok_workflow.storage import WorkflowStorage
+from tiktok_workflow.telegram_menus import MenuEngine, MenuResponse
 from tiktok_workflow.tiktok_client import (
     DEFAULT_CHUNK_SIZE_BYTES,
     SINGLE_UPLOAD_LIMIT_BYTES,
@@ -26,7 +28,11 @@ from tiktok_workflow.web import (
     build_home_html,
     build_privacy_html,
     build_terms_html,
+    build_upload_page_html,
     complete_tiktok_oauth_callback,
+    complete_web_video_upload,
+    create_upload_link,
+    sanitize_video_extension,
     start_tiktok_oauth_flow,
 )
 
@@ -511,6 +517,97 @@ class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
                 with patch.dict(os.environ, env_without_scope, clear=True):
                     settings = load_settings(PROJECT_ROOT / "config" / "accounts.json")
                     self.assertEqual(settings.tiktok_oauth_scope, "video.upload")
+            finally:
+                storage.close()
+
+    async def test_web_upload_token_lifecycle_and_session_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            storage = WorkflowStorage(tmp_path / "workflow.db")
+            try:
+                cfg = load_accounts_config(PROJECT_ROOT / "config" / "accounts.json")
+                orchestrator = AgentOrchestrator(
+                    accounts_config=cfg,
+                    ai_provider=RuleBasedAIProvider(),
+                    storage=storage,
+                    rendered_dir=tmp_path / "rendered",
+                )
+                menu = MenuEngine(
+                    storage=storage,
+                    accounts_config=cfg,
+                    orchestrator=orchestrator,
+                )
+
+                # 1. Extension sanitization allowlist
+                self.assertEqual(sanitize_video_extension("My Clip.MOV"), ".mov")
+                self.assertEqual(sanitize_video_extension("bad/path/virus.exe"), ".mp4")
+                self.assertEqual(sanitize_video_extension(None), ".mp4")
+
+                # 2. Generate private link and verify HTML contains token & upload endpoint
+                link = create_upload_link(
+                    chat_id=9988,
+                    user_id=7766,
+                    storage=storage,
+                    public_base_url="https://bot.example.com",
+                    ttl_minutes=30,
+                )
+                self.assertTrue(link.startswith("https://bot.example.com/upload/"))
+                token = link.rsplit("/", 1)[-1]
+                self.assertEqual(storage.get_upload_token(token), (9988, 7766))
+                # Non-destructive check preserves token for browser reloads
+                self.assertEqual(storage.get_upload_token(token), (9988, 7766))
+
+                page_html = build_upload_page_html(token, max_mb=250)
+                self.assertIn(token, page_html)
+                self.assertIn("250 MB", page_html)
+
+                # 3. Completing upload consumes token once, creates TelegramSession, pushes menu
+                raw_file = tmp_path / "large_clip.mp4"
+                raw_file.write_bytes(b"fake-video-bytes")
+                sent_menus: list[tuple[int, MenuResponse]] = []
+
+                async def capture_menu(chat_id: int, resp: MenuResponse) -> None:
+                    sent_menus.append((chat_id, resp))
+
+                result = await complete_web_video_upload(
+                    token=token,
+                    raw_path=raw_file,
+                    storage=storage,
+                    menu_engine=menu,
+                    send_menu_callback=capture_menu,
+                    probe_duration=lambda _p: 42.5,
+                )
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["duration_sec"], 42.5)
+                self.assertIsNone(storage.get_upload_token(token))
+                self.assertEqual(len(sent_menus), 1)
+                self.assertEqual(sent_menus[0][0], 9988)
+                self.assertTrue(len(sent_menus[0][1].buttons) > 0)
+
+                sess = storage.get_session(result["session_id"])
+                self.assertIsNotNone(sess)
+                self.assertEqual(sess.source_video_path, str(raw_file))
+                self.assertEqual(sess.video_duration_sec, 42.5)
+
+                # 4. Replaying same token fails and cleans up duplicate file
+                replay_file = tmp_path / "replay.mp4"
+                replay_file.write_bytes(b"dup")
+                with self.assertRaises(ValueError):
+                    await complete_web_video_upload(
+                        token=token,
+                        raw_path=replay_file,
+                        storage=storage,
+                        menu_engine=menu,
+                        send_menu_callback=capture_menu,
+                        probe_duration=lambda _p: 10.0,
+                    )
+                self.assertFalse(replay_file.exists())
+
+                # 5. Expired token is rejected
+                expired_at = (utc_now() - timedelta(minutes=1)).isoformat()
+                storage.save_upload_token("expired_tok", 1, 2, expired_at)
+                self.assertIsNone(storage.get_upload_token("expired_tok"))
+                self.assertIsNone(storage.consume_upload_token("expired_tok"))
             finally:
                 storage.close()
 
