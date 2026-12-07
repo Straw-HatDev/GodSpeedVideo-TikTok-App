@@ -560,6 +560,9 @@ class TikTokClientTests(unittest.IsolatedAsyncioTestCase):
                 page_html = build_upload_page_html(token, max_mb=250)
                 self.assertIn(token, page_html)
                 self.assertIn("250 MB", page_html)
+                self.assertIn("Array.isArray(parsed.detail)", page_html)
+                import tiktok_workflow.web as web_mod
+                self.assertTrue(hasattr(web_mod, "FastAPIRequest"))
 
                 # 3. Completing upload consumes token once, creates TelegramSession, pushes menu
                 raw_file = tmp_path / "large_clip.mp4"

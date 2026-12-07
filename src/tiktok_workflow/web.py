@@ -19,6 +19,11 @@ from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.tiktok_client import TikTokClient
 from tiktok_workflow.video_editor import probe_video_duration
 
+try:
+    from fastapi import Request as FastAPIRequest
+except ImportError:  # pragma: no cover - stdlib-only local test environments
+    FastAPIRequest = Any  # type: ignore[misc, assignment]
+
 logger = logging.getLogger(__name__)
 
 MAX_WEB_UPLOAD_BYTES: int = 250 * 1024 * 1024
@@ -168,7 +173,15 @@ def build_upload_page_html(token: str, max_mb: int = 250) -> str:
           let detail = "Upload failed (" + xhr.status + ").";
           try {{
             const parsed = JSON.parse(xhr.responseText);
-            if (parsed && parsed.detail) detail = parsed.detail;
+            if (parsed && parsed.detail) {{
+              if (typeof parsed.detail === "string") {{
+                detail = parsed.detail;
+              }} else if (Array.isArray(parsed.detail)) {{
+                detail = parsed.detail.map((d) => (d && d.msg ? d.msg : JSON.stringify(d))).join("; ");
+              }} else {{
+                detail = JSON.stringify(parsed.detail);
+              }}
+            }}
           }} catch (_) {{}}
           statusEl.textContent = detail;
         }}
@@ -464,8 +477,7 @@ def create_web_app(
         max_mb = max(1, max_upload_bytes // (1024 * 1024))
         return HTMLResponse(build_upload_page_html(token, max_mb=max_mb))
 
-    @app.post("/upload/{token}")
-    async def upload_video(token: str, request: Request) -> dict[str, Any]:
+    async def upload_video(token: str, request: FastAPIRequest) -> dict[str, Any]:
         if storage.get_upload_token(token) is None:
             raise HTTPException(
                 status_code=403,
@@ -530,5 +542,12 @@ def create_web_app(
             raw_path.unlink(missing_ok=True)
             logger.exception("Failed finishing web video upload")
             raise HTTPException(status_code=500, detail=f"Failed to start video session: {exc}") from exc
+
+    upload_video.__annotations__ = {
+        "token": str,
+        "request": Request,
+        "return": dict[str, Any],
+    }
+    app.post("/upload/{token}")(upload_video)
 
     return app
