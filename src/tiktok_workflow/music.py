@@ -354,3 +354,54 @@ def analyze_music_beats(
         )
     except (FileNotFoundError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def build_audio_preview_command(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    duration_sec: float = 5.0,
+) -> list[str]:
+    """Build the FFmpeg command to clip the opening seconds of a track into a lightweight MP3."""
+    dur = max(0.5, float(duration_sec))
+    return [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        "0",
+        "-t",
+        f"{dur:.3f}",
+        "-i",
+        str(source_path),
+        "-vn",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        str(output_path),
+    ]
+
+
+def render_audio_preview(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    duration_sec: float = 5.0,
+    timeout_sec: float = 20.0,
+) -> Path:
+    """Clip the first duration_sec seconds of an audio file into a preview MP3."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = build_audio_preview_command(source_path, out, duration_sec=duration_sec)
+    subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    return out

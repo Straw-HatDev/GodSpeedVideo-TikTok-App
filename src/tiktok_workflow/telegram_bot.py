@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 from tiktok_workflow.config import AppSettings
 from tiktok_workflow.models import JobStatus, SessionStep, utc_now
+from tiktok_workflow.music import render_audio_preview
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_menus import MenuEngine, MenuResponse
 from tiktok_workflow.video_editor import probe_video_duration
@@ -431,9 +433,43 @@ class TelegramWorkflowBot:
         if not await self._guard(update):
             return
         query = update.callback_query
+        data = query.data or ""
+        if data.startswith("musprev:"):
+            track_id = data.split(":", 1)[1]
+            track = self.menu_engine.music_library.get_track(track_id)
+            if track is None or not track.path.exists():
+                await query.answer("Track not found in library.", show_alert=True)
+                return
+            await query.answer(f"Sending 5s preview: {track.name[:35]}")
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    preview_path = Path(tmp) / f"preview_{track.track_id}.mp3"
+                    await asyncio.to_thread(
+                        render_audio_preview,
+                        track.path,
+                        preview_path,
+                        duration_sec=5.0,
+                    )
+                    with preview_path.open("rb") as fh:
+                        await context.bot.send_audio(
+                            chat_id=update.effective_chat.id,
+                            audio=fh,
+                            title=f"{track.name[:48]} (5s preview)",
+                            duration=5,
+                            caption=f"🔊 5s preview: {track.name}",
+                            write_timeout=60,
+                            read_timeout=60,
+                        )
+            except Exception as exc:
+                logger.exception("Audio preview failed for track %s", track_id)
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=f"Could not generate 5s audio preview for '{track.name}': {exc}",
+                )
+            return
+
         await query.answer()
 
-        data = query.data or ""
         if data.startswith("sched:") and not data.endswith(":custom"):
             parts = data.split(":")
             sess = self.storage.get_session(parts[1]) if len(parts) >= 2 else None
@@ -445,7 +481,12 @@ class TelegramWorkflowBot:
                 await query.edit_message_text(
                     "AI agents are cutting to talking/showing moments, adding spoken subtitles, mixing music, and rendering..."
                 )
-        elif data.startswith("setmus:") and not data.endswith(":upload") and not data.endswith(":back"):
+        elif (
+            data.startswith("setmus:")
+            and not data.endswith(":upload")
+            and not data.endswith(":back")
+            and not data.endswith(":list")
+        ):
             await query.edit_message_text(
                 "Re-rendering video with your selected music..."
             )
@@ -547,6 +588,21 @@ class TelegramWorkflowBot:
                                 "but the preview exceeded Telegram's send limit — it is still ready to approve below."
                             ),
                         )
+        if (
+            response.edit_origin_message
+            and origin_message is not None
+            and not response.should_send_previews
+        ):
+            try:
+                await origin_message.edit_text(
+                    text=response.text,
+                    reply_markup=_to_inline_markup(response),
+                )
+                return
+            except Exception as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.warning("Could not edit menu message in place; sending new message: %s", exc)
         await context.bot.send_message(
             chat_id=chat_id,
             text=response.text,

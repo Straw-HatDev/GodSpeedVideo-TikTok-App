@@ -41,6 +41,7 @@ class MenuResponse:
     buttons: list[list[MenuButton]] = field(default_factory=list)
     jobs: list[VideoJob] = field(default_factory=list)
     should_send_previews: bool = False
+    edit_origin_message: bool = False
 
 
 def parse_schedule_choice(
@@ -238,47 +239,71 @@ class MenuEngine:
         session: TelegramSession,
         *,
         note: str | None = None,
+        expanded: bool = False,
     ) -> MenuResponse:
         sid = session.session_id
-        tracks = self.music_library.list_tracks()[:8]
-        rows: list[list[MenuButton]] = [
-            [MenuButton("No Music (Original Audio / TikTok Drafts)", f"mus:{sid}:none")],
-            [MenuButton("Upload Audio Track (MP3 / Audio)", f"mus:{sid}:upload")],
-        ]
-        for track in tracks:
-            rows.append([MenuButton(f"🎵 {track.name[:36]}", f"mus:{sid}:{track.track_id}")])
+        tracks = self.music_library.list_tracks()[:40]
+        if not expanded:
+            rows: list[list[MenuButton]] = [
+                [
+                    MenuButton("No Music", f"mus:{sid}:none"),
+                    MenuButton("Music", f"mus:{sid}:list"),
+                ]
+            ]
+        else:
+            rows = [
+                [
+                    MenuButton("No Music", f"mus:{sid}:none"),
+                    MenuButton("Music ▼", f"mus:{sid}:list"),
+                ]
+            ]
+            for track in tracks:
+                rows.append(
+                    [
+                        MenuButton(f"🎵 {track.name[:30]}", f"mus:{sid}:{track.track_id}"),
+                        MenuButton("🔊", f"musprev:{track.track_id}"),
+                    ]
+                )
+            rows.append([MenuButton("➕ Upload New Song", f"mus:{sid}:upload")])
 
         if session.edit_style == "edit":
-            if tracks:
+            if not expanded:
                 body = (
                     "Mixtape Soundtrack (Recommended for Edit mode):\n"
-                    "Pick a saved track or upload a new audio file.\n"
-                    "Your mixtape video cuts will lock directly onto this song's audio beats."
+                    "Choose Music to browse your saved songs (tap 🔊 for a 5s preview) "
+                    "or upload a track, or pick No Music to cut on the clip's own audio beats."
+                )
+            elif tracks:
+                body = (
+                    "Mixtape Soundtrack:\n"
+                    "Tap a song to select it, or tap 🔊 for a 5s preview of the start.\n"
+                    "Your mixtape video cuts will lock directly onto the chosen song's beats."
                 )
             else:
                 body = (
-                    "Mixtape Soundtrack (Recommended for Edit mode):\n"
+                    "Mixtape Soundtrack:\n"
                     "No saved tracks in your library yet.\n"
-                    "Upload an MP3/audio file so your mixtape cuts lock onto its beats, "
-                    "or choose No Music to cut on the clip's own audio beats."
+                    "Tap Upload New Song below to add an MP3/audio track, or choose No Music."
                 )
+        elif not expanded:
+            body = (
+                "Background Music (Optional):\n"
+                "Choose Music to browse saved songs (with 5s 🔊 previews) or upload a track, "
+                "or pick No Music to keep your original audio."
+            )
         elif tracks:
             body = (
                 "Background Music (Optional):\n"
-                "Pick a saved track or upload a new audio file.\n"
-                "Selected music blends smoothly under your voice while highlighting vocals "
-                "and reducing background noise."
+                "Tap a song to select it, or tap 🔊 for a 5s preview of the start."
             )
         else:
             body = (
                 "Background Music (Optional):\n"
                 "No saved tracks in your library yet.\n"
-                "Upload an MP3/audio file to save & blend under your voice "
-                "(vocals boosted, noise reduced), or choose No Music to pick "
-                "a trending sound in TikTok Drafts."
+                "Tap Upload New Song below to add an MP3/audio track, or choose No Music."
             )
         text = f"{note}\n\n{body}" if note else body
-        return MenuResponse(text=text, buttons=rows)
+        return MenuResponse(text=text, buttons=rows, edit_origin_message=expanded)
 
     def _schedule_picker_menu(
         self,
@@ -485,6 +510,11 @@ class MenuEngine:
         parts = callback_data.split(":")
         if len(parts) >= 2 and parts[0] == "perf":
             return await self._start_perf_input_for_job(parts[1])
+        if len(parts) >= 2 and parts[0] == "musprev":
+            track = self.music_library.get_track(parts[1])
+            if track is None:
+                return MenuResponse(text="Track not found in library.")
+            return MenuResponse(text=f"5s preview ready for '{track.name}'.")
         if len(parts) < 3:
             return MenuResponse(text="Invalid menu action.")
 
@@ -513,6 +543,8 @@ class MenuEngine:
 
         if action == "mus":
             choice = parts[2]
+            if choice == "list":
+                return self._music_picker_menu(session, expanded=True)
             if choice == "none":
                 session.selected_music_path = None
                 session.state = SessionStep.SELECT_SCHEDULE
@@ -765,6 +797,8 @@ class MenuEngine:
 
         if action == "setmus" and len(parts) >= 4:
             target, choice = parts[2], parts[3]
+            if choice == "list":
+                return self._music_options_for_job(session, target, expanded=True)
             if choice == "back":
                 session.editing_job_id = None
                 session.state = SessionStep.REVIEW
@@ -826,29 +860,57 @@ class MenuEngine:
 
         return MenuResponse(text="Unsupported menu action.")
 
-    def _music_options_for_job(self, session: TelegramSession, target_job_id: str) -> MenuResponse:
+    def _music_options_for_job(
+        self,
+        session: TelegramSession,
+        target_job_id: str,
+        *,
+        expanded: bool = False,
+    ) -> MenuResponse:
         sid = session.session_id
         if target_job_id == "all":
             label = "all accounts in this batch"
         else:
             job = self.storage.get_job(target_job_id)
             label = self.accounts_config.get(job.account_id).short_label if job else target_job_id
-        tracks = self.music_library.list_tracks()[:8]
-        rows: list[list[MenuButton]] = [
-            [MenuButton("No Music (Remove Music)", f"setmus:{sid}:{target_job_id}:none")],
-            [MenuButton("Upload New Audio Track", f"setmus:{sid}:{target_job_id}:upload")],
-        ]
-        for track in tracks:
-            rows.append(
-                [MenuButton(f"🎵 {track.name[:36]}", f"setmus:{sid}:{target_job_id}:{track.track_id}")]
+        tracks = self.music_library.list_tracks()[:40]
+        if not expanded:
+            rows: list[list[MenuButton]] = [
+                [
+                    MenuButton("No Music", f"setmus:{sid}:{target_job_id}:none"),
+                    MenuButton("Music", f"setmus:{sid}:{target_job_id}:list"),
+                ],
+                [MenuButton("Back to Review", f"setmus:{sid}:{target_job_id}:back")],
+            ]
+            text = (
+                f"Background music for {label}:\n"
+                "Choose Music to pick a saved song (with 5s 🔊 previews) or upload a track, "
+                "or choose No Music."
             )
-        rows.append([MenuButton("Back to Review", f"setmus:{sid}:{target_job_id}:back")])
+        else:
+            rows = [
+                [
+                    MenuButton("No Music", f"setmus:{sid}:{target_job_id}:none"),
+                    MenuButton("Music ▼", f"setmus:{sid}:{target_job_id}:list"),
+                ]
+            ]
+            for track in tracks:
+                rows.append(
+                    [
+                        MenuButton(f"🎵 {track.name[:30]}", f"setmus:{sid}:{target_job_id}:{track.track_id}"),
+                        MenuButton("🔊", f"musprev:{track.track_id}"),
+                    ]
+                )
+            rows.append([MenuButton("➕ Upload New Song", f"setmus:{sid}:{target_job_id}:upload")])
+            rows.append([MenuButton("Back to Review", f"setmus:{sid}:{target_job_id}:back")])
+            text = (
+                f"Pick background music for {label}:\n"
+                "Tap a song to re-render with it, or tap 🔊 for a 5s preview."
+            )
         return MenuResponse(
-            text=(
-                f"Pick background music for {label} (will re-render video with vocal boost "
-                "& background noise reduction):"
-            ),
+            text=text,
             buttons=rows,
+            edit_origin_message=expanded,
         )
 
     async def handle_music_upload(

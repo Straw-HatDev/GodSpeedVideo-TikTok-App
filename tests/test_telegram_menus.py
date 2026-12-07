@@ -10,7 +10,7 @@ from pathlib import Path
 from tiktok_workflow.agents import AgentOrchestrator, RuleBasedAIProvider
 from tiktok_workflow.config import load_accounts_config
 from tiktok_workflow.models import EditPlan, JobStatus, PublishTarget, SessionStep, resolve_timezone
-from tiktok_workflow.music import MusicLibrary
+from tiktok_workflow.music import MusicLibrary, build_audio_preview_command
 from tiktok_workflow.storage import WorkflowStorage
 from tiktok_workflow.telegram_menus import (
     MenuEngine,
@@ -341,9 +341,33 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await engine.handle_callback(f"acct:{session.session_id}:both_faces", render=False)
                 music_menu = await engine.handle_callback(f"style:{session.session_id}:standard", render=False)
-                for row in music_menu.buttons:
+                # Collapsed state shows ONLY "No Music" and "Music"
+                self.assertEqual(len(music_menu.buttons), 1)
+                self.assertEqual([b.text for b in music_menu.buttons[0]], ["No Music", "Music"])
+                self.assertFalse(music_menu.edit_origin_message)
+
+                # Clicking "Music" expands the song list beneath with a 🔊 5s preview button per song
+                expanded_music = await engine.handle_callback(f"mus:{session.session_id}:list", render=False)
+                self.assertTrue(expanded_music.edit_origin_message)
+                expanded_cbs = [b.callback_data for r in expanded_music.buttons for b in r]
+                self.assertIn(f"mus:{session.session_id}:{long_track.track_id}", expanded_cbs)
+                self.assertIn(f"musprev:{long_track.track_id}", expanded_cbs)
+                self.assertIn(f"mus:{session.session_id}:upload", expanded_cbs)
+                song_rows = [r for r in expanded_music.buttons if any(b.callback_data.startswith("musprev:") for b in r)]
+                self.assertEqual(len(song_rows), 2)
+                for row in song_rows:
+                    self.assertEqual(row[1].text, "🔊")
+                for row in expanded_music.buttons:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+                # Preview command + callback validation
+                prev_cmd = build_audio_preview_command(long_track_path, tmp_path / "prev.mp3")
+                self.assertEqual(prev_cmd[prev_cmd.index("-ss") + 1], "0")
+                self.assertEqual(prev_cmd[prev_cmd.index("-t") + 1], "5.000")
+                self.assertIn("libmp3lame", prev_cmd)
+                prev_resp = await engine.handle_callback(f"musprev:{long_track.track_id}", render=False)
+                self.assertIn("5s preview ready", prev_resp.text)
 
                 sched_menu = await engine.handle_callback(
                     f"mus:{session.session_id}:{long_track.track_id}",
@@ -372,7 +396,15 @@ class TelegramMenusTests(unittest.IsolatedAsyncioTestCase):
                     f"jobmus:{session.session_id}:{job_a.job_id}",
                     render=False,
                 )
-                for row in opts_a.buttons:
+                self.assertEqual([b.text for b in opts_a.buttons[0]], ["No Music", "Music"])
+                opts_a_expanded = await engine.handle_callback(
+                    f"setmus:{session.session_id}:{job_a.job_id}:list",
+                    render=False,
+                )
+                self.assertTrue(opts_a_expanded.edit_origin_message)
+                exp_cbs = [b.callback_data for r in opts_a_expanded.buttons for b in r]
+                self.assertIn(f"musprev:{standalone_track.track_id}", exp_cbs)
+                for row in opts_a_expanded.buttons:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
