@@ -93,6 +93,7 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         notify_callback=bot.send_notification if cfg.telegram_bot_token else None,
     )
     bot.auto_distributor = auto_distributor
+    default_chat_id = min(cfg.telegram_allowed_user_ids) if cfg.telegram_allowed_user_ids else 0
     scheduler = DraftScheduler(
         storage=storage,
         accounts_config=cfg.accounts_config,
@@ -103,6 +104,9 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         learning_engine=learning_engine,
         preferred_privacy=cfg.tiktok_privacy_level,
         public_base_url=cfg.public_base_url,
+        vault_dir=cfg.vault_dir,
+        vault_push_interval_seconds=120,
+        default_chat_id=default_chat_id,
     )
     bot.scheduler = scheduler
     web_app = create_web_app(

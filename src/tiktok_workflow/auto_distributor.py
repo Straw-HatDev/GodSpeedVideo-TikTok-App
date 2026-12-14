@@ -549,6 +549,7 @@ class AutoDistributor:
             shutil.copy2(out_mp4, vault_mp4)
             vault_meta = {
                 "job_id": job_id,
+                "chat_id": target_chat,
                 "account_id": account.account_id,
                 "account_name": account.display_name,
                 "filename": vault_mp4.name,
@@ -563,6 +564,7 @@ class AutoDistributor:
                 "file_size_bytes": vault_mp4.stat().st_size if vault_mp4.exists() else 0,
                 "scheduled_at": scheduled_utc.isoformat(),
                 "source_label": source_label,
+                "pushed_to_drafts": False,
                 "created_at": utc_now().isoformat(),
             }
             vault_meta_path.write_text(json.dumps(vault_meta, indent=2), encoding="utf-8")
@@ -575,22 +577,21 @@ class AutoDistributor:
                 user_id=target_user,
                 account_id=account.account_id,
                 source_video_path=str(source_path),
-                rendered_video_path=str(out_mp4),
+                rendered_video_path=str(vault_mp4),
                 theme_id=spec.lighting_label,
                 edit_plan_json=json.dumps(plan_meta),
                 caption=caption,
                 hashtags=hashtags,
-                status=JobStatus.APPROVED,
+                status=JobStatus.AWAITING_REVIEW,
                 scheduled_at=scheduled_utc.isoformat(),
-                publish_target=publish_target,
+                publish_target=PublishTarget.DRAFT,
                 edit_style="standard",
             )
             self.storage.save_job(job)
             created_jobs.append(job)
 
-            local_str = scheduled_utc.astimezone(tz).strftime("%b %d %H:%M %Z")
             summary_lines.append(
-                f"<b>{idx + 1}. {html.escape(account.display_name)}</b> — {html.escape(local_str)}\n"
+                f"<b>{idx + 1}. {html.escape(account.display_name)}</b> — Queued in Vault (auto-pushes to Drafts every 2 min)\n"
                 f"   • Header: <code>{html.escape(header_title)}</code>\n"
                 f"   • Variant: {html.escape(spec.label)} ({out_duration:.1f}s) · filter: <code>{html.escape(spec.lighting_label)}</code>\n"
                 f"   • Caption: {html.escape(caption[:110])}\n"

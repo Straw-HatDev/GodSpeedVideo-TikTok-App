@@ -649,6 +649,8 @@ def create_web_app(
                     "duration_sec": meta.get("duration_sec", 0.0),
                     "file_size_bytes": mp4.stat().st_size,
                     "scheduled_at": meta.get("scheduled_at") or "",
+                    "pushed_to_drafts": bool(meta.get("pushed_to_drafts", False)),
+                    "pushed_at": meta.get("pushed_at") or "",
                     "created_at": meta.get("created_at") or "",
                     "video_url": f"/vault/media/{account_id}/{mp4.name}",
                 }
@@ -725,11 +727,16 @@ def create_web_app(
                     vurl = html.escape(str(it["video_url"]))
                     dur = float(it.get("duration_sec") or 0.0)
                     mb = float(it.get("file_size_bytes") or 0) / (1024 * 1024)
+                    status_badge = (
+                        "<span class='b ok'>IN DRAFTS</span>"
+                        if it.get("pushed_to_drafts")
+                        else "<span class='b wait'>QUEUED (2M)</span>"
+                    )
                     cards.append(
                         f"<div class='card'>"
                         f"<video src='{vurl}' controls playsinline preload='metadata'></video>"
                         f"<div class='meta'>"
-                        f"<div class='badges'><span class='b'>{safe_speed}</span>"
+                        f"<div class='badges'>{status_badge}<span class='b'>{safe_speed}</span>"
                         f"<span class='b'>{dur:.1f}s</span>"
                         f"<span class='b'>{safe_filter}</span></div>"
                         f"<h3>{safe_title}</h3>"
@@ -758,7 +765,7 @@ def create_web_app(
             ".card{background:#0f172a;border:1px solid #1e293b;border-radius:16px;overflow:hidden;display:flex;flex-direction:column}"
             "video{width:100%;aspect-ratio:9/16;background:#020617;object-fit:cover}"
             ".meta{padding:12px 14px;display:flex;flex-direction:column;gap:6px}"
-            ".badges{display:flex;flex-wrap:wrap;gap:6px} .b{font-size:11px;background:#1e293b;color:#7dd3fc;padding:2px 8px;border-radius:999px}"
+            ".badges{display:flex;flex-wrap:wrap;gap:6px} .b{font-size:11px;background:#1e293b;color:#7dd3fc;padding:2px 8px;border-radius:999px} .b.ok{background:#10b98126;color:#34d399} .b.wait{background:#f59e0b26;color:#fbbf24}"
             "h3{margin:2px 0 0;font-size:14px;color:#f8fafc} .hdr{font-size:12px;color:#fbbf24}"
             "p{margin:0;font-size:12px;color:#cbd5e1;line-height:1.4} .tags{font-size:11px;color:#34d399;word-break:break-word}"
             ".actions a{display:inline-block;margin-top:6px;padding:7px 12px;border-radius:10px;background:#10b98122;color:#34d399;border:1px solid #10b98155;text-decoration:none;font-size:12px;font-weight:600}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -136,6 +137,9 @@ class DraftScheduler:
         metrics_sync_interval_seconds: int = 21600,
         preferred_privacy: str = "PUBLIC_TO_EVERYONE",
         public_base_url: str = "",
+        vault_dir: Path | None = None,
+        vault_push_interval_seconds: int = 120,
+        default_chat_id: int = 0,
     ) -> None:
         self.storage = storage
         self.accounts_config = accounts_config
@@ -147,7 +151,11 @@ class DraftScheduler:
         self.metrics_sync_interval_seconds = max(60, int(metrics_sync_interval_seconds))
         self.preferred_privacy = preferred_privacy
         self.public_base_url = public_base_url.rstrip("/")
+        self.vault_dir = vault_dir
+        self.vault_push_interval_seconds = max(10, int(vault_push_interval_seconds))
+        self.default_chat_id = int(default_chat_id)
         self._last_metrics_sync: datetime | None = None
+        self._last_vault_push: datetime | None = None
         self._run_lock = asyncio.Lock()
 
     def _auth_start_url(self, account_id: str) -> str:
@@ -417,13 +425,108 @@ class DraftScheduler:
                 synced += 1
         return synced
 
+    async def push_vault_to_drafts_once(self) -> int:
+        """Push all unpushed altered videos in each account's Vault to its TikTok Drafts (Inbox)."""
+        if self.vault_dir is None or not self.vault_dir.exists():
+            return 0
+
+        pushed_count = 0
+        for acc_id, account in self.accounts_config.accounts.items():
+            acc_dir = self.vault_dir / acc_id
+            if not acc_dir.exists():
+                continue
+
+            mp4s = sorted(acc_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+            if not mp4s:
+                continue
+
+            # Skip if this TikTok account has not completed OAuth yet
+            if self.storage.get_oauth_token(acc_id) is None:
+                continue
+
+            for mp4_path in mp4s:
+                meta_path = mp4_path.with_suffix(".json")
+                meta: dict = {}
+                if meta_path.exists():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                if meta.get("pushed_to_drafts"):
+                    continue
+
+                job_id = str(meta.get("job_id") or mp4_path.stem)
+                try:
+                    publish_id = await self.tiktok_client.upload_video_to_inbox(acc_id, mp4_path)
+                    meta["pushed_to_drafts"] = True
+                    meta["publish_id"] = publish_id
+                    meta["pushed_at"] = utc_now().isoformat()
+                    meta["last_error"] = None
+                    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+                    # Sync SQLite job status if a matching job exists
+                    try:
+                        self.storage.update_job_status(
+                            job_id,
+                            JobStatus.SENT_TO_INBOX,
+                            publish_id=publish_id,
+                            error_message=None,
+                        )
+                    except Exception:
+                        pass
+
+                    pushed_count += 1
+                    logger.info(
+                        "Pushed vault video %s to %s TikTok Drafts (publish_id=%s)",
+                        mp4_path.name,
+                        account.display_name,
+                        publish_id,
+                    )
+
+                    chat_id = int(meta.get("chat_id") or self.default_chat_id or 0)
+                    if chat_id and self.notify_callback is not None:
+                        caption = str(meta.get("caption") or "").strip()
+                        tags = " ".join(str(t) for t in (meta.get("hashtags") or [])).strip()
+                        full_copy = f"{caption}\n\n{tags}".strip() if (caption and tags) else (caption or tags)
+                        msg = (
+                            f"<b>Vault Video Pushed to TikTok Drafts!</b>\n\n"
+                            f"<b>Account:</b> {html.escape(account.display_name, quote=False)}\n"
+                            f"<b>Header:</b> <code>{html.escape(str(meta.get('header_title') or mp4_path.stem), quote=False)}</code>\n"
+                            f"<b>Variant:</b> {html.escape(str(meta.get('speed_label') or '1.00x'), quote=False)} · "
+                            f"<code>{html.escape(str(meta.get('lighting_filter') or ''), quote=False)}</code>\n"
+                            f"<b>Publish ID:</b> <code>{html.escape(publish_id, quote=False)}</code>\n\n"
+                            f"<b>Caption + Hashtags (tap to copy):</b>\n"
+                            f"<pre><code>{html.escape(full_copy, quote=False)}</code></pre>"
+                        )
+                        await self._safe_notify(chat_id, msg)
+                except Exception as exc:
+                    logger.warning(
+                        "Vault draft push failed for %s (%s): %s",
+                        mp4_path.name,
+                        account.display_name,
+                        exc,
+                    )
+                    meta["last_error"] = str(exc)[:300]
+                    try:
+                        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+        return pushed_count
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
-        """Continuously dispatch due jobs and periodically sync TikTok video metrics."""
+        """Continuously dispatch due jobs, push Vault videos to TikTok Drafts every 2 min, and sync metrics."""
         while not stop_event.is_set():
             try:
                 await self.run_once()
+                now = utc_now()
+                if (
+                    self._last_vault_push is None
+                    or (now - self._last_vault_push).total_seconds()
+                    >= self.vault_push_interval_seconds
+                ):
+                    await self.push_vault_to_drafts_once()
+                    self._last_vault_push = utc_now()
                 if self.learning_engine is not None:
-                    now = utc_now()
                     if (
                         self._last_metrics_sync is None
                         or (now - self._last_metrics_sync).total_seconds()
