@@ -7,6 +7,7 @@ import logging
 import signal
 
 from tiktok_workflow.agents import AgentOrchestrator, build_ai_provider
+from tiktok_workflow.auto_distributor import AutoDistributor
 from tiktok_workflow.config import AppSettings, load_settings
 from tiktok_workflow.learning import LearningEngine
 from tiktok_workflow.music import MusicLibrary
@@ -85,6 +86,13 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         menu_engine=menu_engine,
         learning_engine=learning_engine,
     )
+    auto_distributor = AutoDistributor(
+        settings=cfg,
+        storage=storage,
+        accounts_config=cfg.accounts_config,
+        notify_callback=bot.send_notification if cfg.telegram_bot_token else None,
+    )
+    bot.auto_distributor = auto_distributor
     scheduler = DraftScheduler(
         storage=storage,
         accounts_config=cfg.accounts_config,
@@ -104,6 +112,7 @@ async def run_cloud_app(settings: AppSettings | None = None) -> None:
         raw_uploads_dir=cfg.raw_uploads_dir,
         menu_engine=menu_engine,
         send_menu_callback=bot.send_menu if cfg.telegram_bot_token else None,
+        auto_distributor=auto_distributor,
     )
 
     import uvicorn

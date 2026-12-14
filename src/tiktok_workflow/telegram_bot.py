@@ -45,12 +45,14 @@ class TelegramWorkflowBot:
         menu_engine: MenuEngine,
         learning_engine: Any = None,
         scheduler: Any = None,
+        auto_distributor: Any = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.menu_engine = menu_engine
         self.learning_engine = learning_engine or getattr(menu_engine, "learning_engine", None)
         self.scheduler = scheduler
+        self.auto_distributor = auto_distributor
         self.application: Any = None
 
     def is_authorized(self, user_id: int | None) -> bool:
@@ -162,14 +164,15 @@ class TelegramWorkflowBot:
         b_label = self._account_label("face_b")
         c_label = self._account_label("account_c")
         await update.effective_message.reply_text(
-            "Send any video from your phone here to start!\n\n"
-            f"Accounts: {a_label}, {c_label}, and {b_label} (all unified).\n"
-            "For every clip, the AI automatically chooses the best visual theme per account, and you pick:\n"
-            "• Standard — cuts to talking/showing moments, adds bottom black-box subtitles with yellow spoken highlight, plus your music\n"
-            "• Edit — TikTok-style mixtape edit where video cuts match the audio beats\n\n"
-            "You can also send any MP3/M4A/WAV audio file anytime to save it to your music library.\n"
-            "For large clips over 20 MB, tap /upload for a direct browser upload link (up to 250 MB).\n\n"
-            "Commands: /upload | /accounts | /status | /brain | /perf | /music | /cancel"
+            "GodSpeedVideo Auto-Scheduler is LIVE!\n\n"
+            f"Connected Accounts: {a_label}, {b_label}, and {c_label}.\n"
+            "Zero menus & zero editing steps — every video from Video Hub (or sent here) is automatically:\n"
+            "• Turned into 3 unique variants (normal 1.00x, micro-slow 0.985x, micro-fast 1.015x)\n"
+            "• Given a subtle lighting filter difference per account\n"
+            "• Stamped with a different classic TikTok white-bubble header title\n"
+            "• Paired with a different caption & non-overlapping hashtags\n"
+            "• Auto-scheduled across all 3 TikTok accounts!\n\n"
+            "Commands: /accounts | /status | /upload | /cancel"
         )
 
     async def _cmd_upload(self, update: Any, context: Any) -> None:
@@ -417,6 +420,27 @@ class TelegramWorkflowBot:
                 )
                 return
             raise
+
+        if self.auto_distributor is not None:
+            caption_hint = (getattr(message, "caption", None) or "").strip()
+            file_title = Path(getattr(media, "file_name", None) or raw_path.name).stem
+            await message.reply_text(
+                "Video received! Creating 3 unique TikTok variants (normal, micro-slow, micro-fast) "
+                "with white-bubble headers & auto-scheduling all 3 accounts..."
+            )
+            try:
+                await self.auto_distributor.ingest_and_schedule(
+                    source_path=raw_path,
+                    title=caption_hint or file_title,
+                    caption_hint=caption_hint,
+                    chat_id=update.effective_chat.id,
+                    user_id=update.effective_user.id,
+                    source_label="Telegram",
+                )
+            except Exception as exc:
+                logger.exception("Auto-distributor failed for Telegram video")
+                await message.reply_text(f"Auto-scheduling failed: {exc}")
+            return
 
         duration = getattr(media, "duration", None)
         duration_sec = float(duration) if duration else probe_video_duration(raw_path, default_sec=30.0)

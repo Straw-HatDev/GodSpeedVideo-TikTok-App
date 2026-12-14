@@ -6,6 +6,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 import secrets
 import uuid
 from datetime import timedelta
@@ -382,6 +383,7 @@ def create_web_app(
     raw_uploads_dir: Path | None = None,
     menu_engine: Any = None,
     send_menu_callback: Callable[[int, Any], Awaitable[None]] | None = None,
+    auto_distributor: Any = None,
     max_upload_bytes: int = MAX_WEB_UPLOAD_BYTES,
 ) -> Any:
     """Create the FastAPI application (lazy-imports FastAPI for stdlib-safe tests)."""
@@ -549,5 +551,69 @@ def create_web_app(
         "return": dict[str, Any],
     }
     app.post("/upload/{token}")(upload_video)
+
+    async def ingest_video_hub(request: FastAPIRequest) -> dict[str, Any]:
+        """Receive a verified MP4 directly from Video Hub and auto-schedule all 3 TikTok accounts."""
+        expected_secret = os.getenv("VIDEO_HUB_INGEST_SECRET", "").strip()
+        if expected_secret:
+            provided = (request.headers.get("x-ingest-secret") or "").strip()
+            if not secrets.compare_digest(provided, expected_secret):
+                raise HTTPException(status_code=403, detail="Invalid ingest secret.")
+
+        if raw_uploads_dir is None or auto_distributor is None:
+            raise HTTPException(status_code=503, detail="Auto-distributor is not configured.")
+
+        title = unquote(request.headers.get("x-video-title") or "").strip() or "Video Hub Clip"
+        caption_hint = unquote(request.headers.get("x-caption-hint") or "").strip()
+        ext = sanitize_video_extension(request.headers.get("x-upload-filename") or "video.mp4")
+
+        raw_uploads_dir.mkdir(parents=True, exist_ok=True)
+        raw_path = raw_uploads_dir / f"vhub_{uuid.uuid4().hex[:12]}{ext}"
+
+        total_bytes = 0
+        try:
+            with raw_path.open("wb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise HTTPException(status_code=413, detail="Video exceeds upload limit.")
+                    fh.write(chunk)
+        except HTTPException:
+            raw_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Ingest stream failed: {exc}") from exc
+
+        if total_bytes == 0:
+            raw_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Empty video payload.")
+
+        async def _run_auto_schedule() -> None:
+            try:
+                await auto_distributor.ingest_and_schedule(
+                    source_path=raw_path,
+                    title=title,
+                    caption_hint=caption_hint,
+                    source_label="Video Hub",
+                )
+            except Exception:
+                logger.exception("Background Video Hub auto-schedule failed for %s", title)
+
+        asyncio.create_task(_run_auto_schedule())
+        return {
+            "status": "accepted",
+            "title": title,
+            "bytes_received": total_bytes,
+            "accounts_scheduled": len(accounts_config.accounts),
+        }
+
+    ingest_video_hub.__annotations__ = {
+        "request": Request,
+        "return": dict[str, Any],
+    }
+    app.post("/api/ingest/video-hub", status_code=202)(ingest_video_hub)
 
     return app
