@@ -15,6 +15,7 @@ import asyncio
 import html
 import json
 import logging
+import shutil
 import subprocess
 import textwrap
 import uuid
@@ -539,6 +540,33 @@ class AutoDistributor:
                 "lighting_filter": spec.lighting_label,
                 "duration_sec": round(out_duration, 2),
             }
+
+            # Archive permanent altered copy + metadata into this account's dedicated Vault
+            vault_dir = self.settings.account_vault_dir(account.account_id)
+            vault_dir.mkdir(parents=True, exist_ok=True)
+            vault_mp4 = vault_dir / f"{job_id}.mp4"
+            vault_meta_path = vault_dir / f"{job_id}.json"
+            shutil.copy2(out_mp4, vault_mp4)
+            vault_meta = {
+                "job_id": job_id,
+                "account_id": account.account_id,
+                "account_name": account.display_name,
+                "filename": vault_mp4.name,
+                "title": display_title,
+                "header_title": header_title,
+                "caption": caption,
+                "hashtags": hashtags,
+                "speed": spec.speed,
+                "speed_label": spec.label,
+                "lighting_filter": spec.lighting_label,
+                "duration_sec": round(out_duration, 2),
+                "file_size_bytes": vault_mp4.stat().st_size if vault_mp4.exists() else 0,
+                "scheduled_at": scheduled_utc.isoformat(),
+                "source_label": source_label,
+                "created_at": utc_now().isoformat(),
+            }
+            vault_meta_path.write_text(json.dumps(vault_meta, indent=2), encoding="utf-8")
+            plan_meta["vault_path"] = str(vault_mp4)
 
             job = VideoJob(
                 job_id=job_id,

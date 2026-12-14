@@ -381,6 +381,7 @@ def create_web_app(
     accounts_config: AccountsConfig,
     tiktok_client: TikTokClient,
     raw_uploads_dir: Path | None = None,
+    vault_dir: Path | None = None,
     menu_engine: Any = None,
     send_menu_callback: Callable[[int, Any], Awaitable[None]] | None = None,
     auto_distributor: Any = None,
@@ -388,7 +389,7 @@ def create_web_app(
 ) -> Any:
     """Create the FastAPI application (lazy-imports FastAPI for stdlib-safe tests)."""
     from fastapi import FastAPI, HTTPException, Query, Request
-    from fastapi.responses import HTMLResponse, RedirectResponse
+    from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
     app = FastAPI(title="TikTok Multi-Agent Workflow", version="0.1.0")
 
@@ -615,5 +616,159 @@ def create_web_app(
         "return": dict[str, Any],
     }
     app.post("/api/ingest/video-hub", status_code=202)(ingest_video_hub)
+
+    def _list_account_vault_items(account_id: str) -> list[dict[str, Any]]:
+        if vault_dir is None:
+            return []
+        acc_dir = vault_dir / account_id
+        if not acc_dir.exists():
+            return []
+        items: list[dict[str, Any]] = []
+        for mp4 in sorted(acc_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+            meta_file = mp4.with_suffix(".json")
+            meta: dict[str, Any] = {}
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            items.append(
+                {
+                    "job_id": meta.get("job_id") or mp4.stem,
+                    "account_id": account_id,
+                    "account_name": meta.get("account_name")
+                    or (accounts_config.get(account_id).display_name if account_id in accounts_config.accounts else account_id),
+                    "filename": mp4.name,
+                    "title": meta.get("title") or mp4.stem,
+                    "header_title": meta.get("header_title") or "",
+                    "caption": meta.get("caption") or "",
+                    "hashtags": meta.get("hashtags") or [],
+                    "speed": meta.get("speed", 1.0),
+                    "speed_label": meta.get("speed_label") or "normal (1.00x)",
+                    "lighting_filter": meta.get("lighting_filter") or "",
+                    "duration_sec": meta.get("duration_sec", 0.0),
+                    "file_size_bytes": mp4.stat().st_size,
+                    "scheduled_at": meta.get("scheduled_at") or "",
+                    "created_at": meta.get("created_at") or "",
+                    "video_url": f"/vault/media/{account_id}/{mp4.name}",
+                }
+            )
+        return items
+
+    @app.get("/api/vault")
+    async def api_list_all_vaults() -> dict[str, Any]:
+        vaults = []
+        for acc_id, prof in accounts_config.accounts.items():
+            items = _list_account_vault_items(acc_id)
+            vaults.append(
+                {
+                    "account_id": acc_id,
+                    "display_name": prof.display_name,
+                    "count": len(items),
+                    "videos": items,
+                }
+            )
+        return {"vaults": vaults}
+
+    @app.get("/api/vault/{account_id}")
+    async def api_list_account_vault(account_id: str) -> dict[str, Any]:
+        if account_id not in accounts_config.accounts:
+            raise HTTPException(status_code=404, detail="Unknown account_id")
+        prof = accounts_config.get(account_id)
+        items = _list_account_vault_items(account_id)
+        return {
+            "account_id": account_id,
+            "display_name": prof.display_name,
+            "count": len(items),
+            "videos": items,
+        }
+
+    @app.get("/vault/media/{account_id}/{filename}")
+    async def serve_vault_media(account_id: str, filename: str) -> FileResponse:
+        if vault_dir is None or account_id not in accounts_config.accounts:
+            raise HTTPException(status_code=404, detail="Vault not found")
+        safe_name = Path(filename).name
+        target = vault_dir / account_id / safe_name
+        if not target.exists() or target.suffix.lower() != ".mp4":
+            raise HTTPException(status_code=404, detail="Vault video not found")
+        return FileResponse(path=str(target), media_type="video/mp4", filename=safe_name)
+
+    @app.delete("/api/vault/{account_id}/{filename}")
+    async def delete_vault_media(account_id: str, filename: str) -> dict[str, bool]:
+        if vault_dir is None or account_id not in accounts_config.accounts:
+            raise HTTPException(status_code=404, detail="Vault not found")
+        safe_name = Path(filename).name
+        target = vault_dir / account_id / safe_name
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Vault video not found")
+        target.unlink(missing_ok=True)
+        target.with_suffix(".json").unlink(missing_ok=True)
+        return {"deleted": True}
+
+    @app.get("/vault", response_class=HTMLResponse)
+    async def vault_dashboard() -> HTMLResponse:
+        sections: list[str] = []
+        for acc_id, prof in accounts_config.accounts.items():
+            items = _list_account_vault_items(acc_id)
+            cards_html = ""
+            if not items:
+                cards_html = "<div class='empty'>No altered videos stored in this account vault yet.</div>"
+            else:
+                cards = []
+                for it in items:
+                    safe_title = html.escape(str(it["title"]))
+                    safe_header = html.escape(str(it["header_title"]))
+                    safe_cap = html.escape(str(it["caption"]))
+                    safe_tags = html.escape(" ".join(it["hashtags"]))
+                    safe_speed = html.escape(str(it["speed_label"]))
+                    safe_filter = html.escape(str(it["lighting_filter"]))
+                    vurl = html.escape(str(it["video_url"]))
+                    dur = float(it.get("duration_sec") or 0.0)
+                    mb = float(it.get("file_size_bytes") or 0) / (1024 * 1024)
+                    cards.append(
+                        f"<div class='card'>"
+                        f"<video src='{vurl}' controls playsinline preload='metadata'></video>"
+                        f"<div class='meta'>"
+                        f"<div class='badges'><span class='b'>{safe_speed}</span>"
+                        f"<span class='b'>{dur:.1f}s</span>"
+                        f"<span class='b'>{safe_filter}</span></div>"
+                        f"<h3>{safe_title}</h3>"
+                        f"<div class='hdr'>Bubble: {safe_header}</div>"
+                        f"<p>{safe_cap}</p>"
+                        f"<div class='tags'>{safe_tags}</div>"
+                        f"<div class='actions'><a href='{vurl}' download>Download MP4 ({mb:.1f} MB)</a></div>"
+                        f"</div></div>"
+                    )
+                cards_html = f"<div class='grid'>{''.join(cards)}</div>"
+            sections.append(
+                f"<section><h2>{html.escape(prof.display_name)} <span>({html.escape(acc_id)} · {len(items)} videos)</span></h2>"
+                f"{cards_html}</section>"
+            )
+
+        page = (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>GodSpeedVideo — Account Vaults</title>"
+            "<style>"
+            "body{margin:0;padding:28px 20px;font-family:system-ui,-apple-system,sans-serif;background:#070b14;color:#e2e8f0}"
+            "h1{margin:0 0 6px;font-size:24px;color:#38bdf8} .sub{color:#94a3b8;margin:0 0 28px;font-size:14px}"
+            "section{margin-bottom:36px} h2{font-size:18px;margin:0 0 14px;color:#f8fafc;border-bottom:1px solid #1e293b;padding-bottom:8px}"
+            "h2 span{font-size:13px;color:#94a3b8;font-weight:500}"
+            ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}"
+            ".card{background:#0f172a;border:1px solid #1e293b;border-radius:16px;overflow:hidden;display:flex;flex-direction:column}"
+            "video{width:100%;aspect-ratio:9/16;background:#020617;object-fit:cover}"
+            ".meta{padding:12px 14px;display:flex;flex-direction:column;gap:6px}"
+            ".badges{display:flex;flex-wrap:wrap;gap:6px} .b{font-size:11px;background:#1e293b;color:#7dd3fc;padding:2px 8px;border-radius:999px}"
+            "h3{margin:2px 0 0;font-size:14px;color:#f8fafc} .hdr{font-size:12px;color:#fbbf24}"
+            "p{margin:0;font-size:12px;color:#cbd5e1;line-height:1.4} .tags{font-size:11px;color:#34d399;word-break:break-word}"
+            ".actions a{display:inline-block;margin-top:6px;padding:7px 12px;border-radius:10px;background:#10b98122;color:#34d399;border:1px solid #10b98155;text-decoration:none;font-size:12px;font-weight:600}"
+            ".empty{padding:20px;border-radius:12px;border:1px dashed #334155;color:#64748b;font-size:13px}"
+            "</style></head><body>"
+            "<h1>GodSpeedVideo — Per-Account Video Vaults</h1>"
+            "<p class='sub'>Each TikTok account has its own persistent vault storing every slightly altered variant (unique speed, lighting filter, white-bubble header, caption &amp; hashtags).</p>"
+            + "".join(sections)
+            + "</body></html>"
+        )
+        return HTMLResponse(page)
 
     return app

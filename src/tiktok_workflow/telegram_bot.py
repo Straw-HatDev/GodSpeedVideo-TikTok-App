@@ -81,6 +81,7 @@ class TelegramWorkflowBot:
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("upload", self._cmd_upload))
         app.add_handler(CommandHandler("accounts", self._cmd_accounts))
+        app.add_handler(CommandHandler("vault", self._cmd_vault))
         app.add_handler(CommandHandler("status", self._cmd_status))
         app.add_handler(CommandHandler("brain", self._cmd_brain))
         app.add_handler(CommandHandler("perf", self._cmd_perf))
@@ -175,7 +176,7 @@ class TelegramWorkflowBot:
             "• Stamped with a different classic TikTok white-bubble header title\n"
             "• Paired with a different caption & non-overlapping hashtags\n"
             f"• Auto-scheduled across all {acc_count} TikTok accounts!\n\n"
-            "Commands: /accounts | /status | /upload | /cancel"
+            "Commands: /vault | /accounts | /status | /upload | /cancel"
         )
 
     async def _cmd_upload(self, update: Any, context: Any) -> None:
@@ -230,6 +231,22 @@ class TelegramWorkflowBot:
             "TikTok Developer Portal and setting TIKTOK_OAUTH_SCOPE=video.upload,video.publish."
         )
         await update.effective_message.reply_text("\n\n".join(lines))
+
+    async def _cmd_vault(self, update: Any, context: Any) -> None:
+        if not await self._guard(update):
+            return
+        if self.settings.accounts_config is None:
+            await update.effective_message.reply_text("No accounts configured.")
+            return
+        lines = ["Account Video Vaults (altered variants archived per account):\n"]
+        for acc_id, prof in self.settings.accounts_config.accounts.items():
+            vdir = self.settings.account_vault_dir(acc_id)
+            mp4s = sorted(vdir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True) if vdir.exists() else []
+            latest = mp4s[0].name if mp4s else "empty"
+            lines.append(f"• {prof.display_name} ({acc_id}): {len(mp4s)} video(s) · latest: {latest}")
+        vault_url = f"{self.settings.public_base_url.rstrip('/')}/vault"
+        lines.append(f"\nOpen Account Vaults Web UI:\n{vault_url}")
+        await update.effective_message.reply_text("\n".join(lines))
 
     async def _cmd_status(self, update: Any, context: Any) -> None:
         if not await self._guard(update):

@@ -84,17 +84,26 @@ class AppSettings:
     def music_dir(self) -> Path:
         return self.data_dir / "music"
 
+    @property
+    def vault_dir(self) -> Path:
+        return self.data_dir / "vault"
+
     def account_rendered_dir(self, account_id: str) -> Path:
         return self.rendered_dir / account_id
+
+    def account_vault_dir(self, account_id: str) -> Path:
+        return self.vault_dir / account_id
 
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.raw_uploads_dir.mkdir(parents=True, exist_ok=True)
         self.rendered_dir.mkdir(parents=True, exist_ok=True)
         self.music_dir.mkdir(parents=True, exist_ok=True)
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
         if self.accounts_config is not None:
             for account_id in self.accounts_config.accounts:
                 self.account_rendered_dir(account_id).mkdir(parents=True, exist_ok=True)
+                self.account_vault_dir(account_id).mkdir(parents=True, exist_ok=True)
 
     def get_timezone(self) -> tzinfo:
         return resolve_timezone(self.default_timezone)
