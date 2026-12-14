@@ -199,23 +199,17 @@ class MenuEngine:
 
     def _account_picker_menu(self, session: TelegramSession) -> MenuResponse:
         sid = session.session_id
-        a_label = self.accounts_config.get("face_a").short_label
-        b_label = self.accounts_config.get("face_b").short_label
-        c_label = self.accounts_config.get("account_c").short_label
+        accounts = list(self.accounts_config.accounts.values())
+        rows = [[MenuButton(f"All {len(accounts)} Accounts", f"acct:{sid}:all_accounts")]]
+        rows.append(
+            [MenuButton(acc.short_label, f"acct:{sid}:{acc.account_id}") for acc in accounts]
+        )
         return MenuResponse(
             text=(
                 f"Video received ({session.video_duration_sec:.1f}s).\n"
                 "Which TikTok account(s) should edit and schedule this clip?"
             ),
-            buttons=[
-                [MenuButton("All 3 Accounts", f"acct:{sid}:all_accounts")],
-                [MenuButton(f"Both ({a_label} & {c_label})", f"acct:{sid}:both_faces")],
-                [
-                    MenuButton(a_label, f"acct:{sid}:face_a"),
-                    MenuButton(c_label, f"acct:{sid}:account_c"),
-                ],
-                [MenuButton(b_label, f"acct:{sid}:face_b")],
-            ],
+            buttons=rows,
         )
 
     def _edit_style_picker_menu(self, session: TelegramSession) -> MenuResponse:

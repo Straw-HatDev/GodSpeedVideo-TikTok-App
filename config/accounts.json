@@ -27,7 +27,6 @@
         "#authenticity"
       ],
       "forbidden_hashtags_from": [
-        "account_c",
         "face_b"
       ],
       "preferred_post_hours": [
@@ -64,8 +63,7 @@
         "#tiktok"
       ],
       "forbidden_hashtags_from": [
-        "face_a",
-        "account_c"
+        "face_a"
       ],
       "preferred_post_hours": [
         13,
@@ -73,43 +71,6 @@
       ],
       "cutting_style": "dynamic_punch",
       "framing_bias": "dynamic_medium",
-      "keep_original_voice": true
-    },
-    "account_c": {
-      "account_id": "account_c",
-      "display_name": "StrawHat-dev",
-      "short_label": "StrawHat-dev",
-      "content_type": "creator_clip",
-      "text_mode": "subtitles_only",
-      "creative_mode": false,
-      "persona": "Fast-paced, contrarian, tactical commentator delivering sharp lessons, coding insights, and bold hot takes.",
-      "tone": "sharp, direct, analytical, high-conviction",
-      "visual_theme_pool": [
-        "cool_editorial",
-        "moody_contrast",
-        "bright_daylight"
-      ],
-      "default_theme_id": "cool_editorial",
-      "hashtag_pool": [
-        "#hottake",
-        "#devlife",
-        "#coding",
-        "#buildinpublic",
-        "#tech",
-        "#software",
-        "#breakdown",
-        "#focus"
-      ],
-      "forbidden_hashtags_from": [
-        "face_a",
-        "face_b"
-      ],
-      "preferred_post_hours": [
-        15,
-        21
-      ],
-      "cutting_style": "rapid_jumpcut",
-      "framing_bias": "tight_zoom_punch",
       "keep_original_voice": true
     }
   }

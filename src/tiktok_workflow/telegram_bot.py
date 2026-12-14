@@ -160,18 +160,21 @@ class TelegramWorkflowBot:
     async def _cmd_start(self, update: Any, context: Any) -> None:
         if not await self._guard(update):
             return
-        a_label = self._account_label("face_a")
-        b_label = self._account_label("face_b")
-        c_label = self._account_label("account_c")
+        acc_names = (
+            [p.short_label for p in self.settings.accounts_config.accounts.values()]
+            if self.settings.accounts_config is not None
+            else []
+        )
+        acc_count = len(acc_names)
+        acc_list = ", ".join(acc_names) if acc_names else "None configured"
         await update.effective_message.reply_text(
             "GodSpeedVideo Auto-Scheduler is LIVE!\n\n"
-            f"Connected Accounts: {a_label}, {b_label}, and {c_label}.\n"
+            f"Connected Accounts ({acc_count}): {acc_list}.\n"
             "Zero menus & zero editing steps — every video from Video Hub (or sent here) is automatically:\n"
-            "• Turned into 3 unique variants (normal 1.00x, micro-slow 0.985x, micro-fast 1.015x)\n"
-            "• Given a subtle lighting filter difference per account\n"
+            f"• Turned into {acc_count} unique variants with micro speed & lighting differences\n"
             "• Stamped with a different classic TikTok white-bubble header title\n"
             "• Paired with a different caption & non-overlapping hashtags\n"
-            "• Auto-scheduled across all 3 TikTok accounts!\n\n"
+            f"• Auto-scheduled across all {acc_count} TikTok accounts!\n\n"
             "Commands: /accounts | /status | /upload | /cancel"
         )
 
